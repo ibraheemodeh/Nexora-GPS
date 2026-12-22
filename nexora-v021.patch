@@ -1,0 +1,196 @@
+--- a/Build/build-unsigned-ipa.sh
++++ b/Build/build-unsigned-ipa.sh
+@@ -12,7 +12,7 @@
+ trap 'rm -rf "$stage"' EXIT
+ mkdir -p "$stage/Payload"
+ ditto Build/DerivedData/Build/Products/Release-iphoneos/Locus.app "$stage/Payload/Locus.app"
+-out="$PWD/Build/NexoraGPS-0.2.0-unsigned.ipa"
++out="$PWD/Build/NexoraGPS-0.2.1-unsigned.ipa"
+ rm -f "$out"
+ (cd "$stage" && /usr/bin/zip -qr "$out" Payload)
+ echo "$out (unsigned; do not claim it is installable)"
+--- a/Locus/Engine/BackgroundKeepAlive.swift
++++ b/Locus/Engine/BackgroundKeepAlive.swift
+@@ -46,8 +46,8 @@
+ }
+ 
+ enum LocationMatchPolicy {
+-    static let maximumDistance: CLLocationDistance = 50
+-    static let maximumAccuracy: CLLocationAccuracy = 65
++    static let maximumDistance: CLLocationDistance = 5
++    static let maximumAccuracy: CLLocationAccuracy = 10
+     static func validFix(_ fix: CLLocation, since: Date, now: Date) -> Bool {
+         CLLocationCoordinate2DIsValid(fix.coordinate) &&
+         fix.coordinate.latitude.isFinite && fix.coordinate.longitude.isFinite &&
+@@ -192,3 +192,36 @@
+         update(result)
+     }
+ }
++
++enum ExactCoordinateInput {
++    static func normalize(_ raw: String) -> String {
++        raw.map { ch -> String in
++            if let digit = ch.wholeNumberValue, (0...9).contains(digit) { return String(digit) }
++            switch ch {
++            case "،": return ","
++            case "٫": return "."
++            case "−": return "-"
++            default: return String(ch)
++            }
++        }.joined()
++    }
++
++    static func parse(_ raw: String) -> CLLocationCoordinate2D? {
++        let parts = normalize(raw).split(separator: ",", omittingEmptySubsequences: false)
++        guard parts.count == 2,
++              let latitude = Double(parts[0].trimmingCharacters(in: .whitespacesAndNewlines)),
++              let longitude = Double(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
++              latitude.isFinite, longitude.isFinite,
++              (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
++        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
++    }
++
++    static func looksNumericPair(_ raw: String) -> Bool {
++        let parts = normalize(raw).split(separator: ",", omittingEmptySubsequences: false)
++        let allowed = CharacterSet(charactersIn: "-+.0123456789eE")
++        return parts.count == 2 && parts.allSatisfy { part in
++            let value = part.trimmingCharacters(in: .whitespacesAndNewlines)
++            return !value.isEmpty && value.unicodeScalars.allSatisfy { allowed.contains($0) }
++        }
++    }
++}
+--- a/Locus/Features/Map/MapHomeView.swift
++++ b/Locus/Features/Map/MapHomeView.swift
+@@ -195,11 +195,24 @@
+         HStack(spacing: 10) {
+             Image(systemName: "magnifyingglass")
+                 .foregroundStyle(.secondary)
+-            TextField("ابحث عن مكان", text: $searchText)
++            TextField("ابحث أو أدخل خط العرض، خط الطول", text: $searchText)
++                .accessibilityIdentifier("precise-coordinate-search")
+                 .textInputAutocapitalization(.words)
+                 .focused($searchFocused)
+                 .submitLabel(.search)
+                 .onSubmit {
++                    let input = searchText
++                    if let coord = ExactCoordinateInput.parse(input) {
++                        pinPlaceName = nil
++                        session.pin = coord
++                        position = .region(MKCoordinateRegion(
++                            center: coord, latitudinalMeters: 800, longitudinalMeters: 800
++                        ))
++                        searchText = ""
++                        search.query = ""
++                    } else if ExactCoordinateInput.looksNumericPair(input) {
++                        session.lastError = "الإحداثيات غير صحيحة. أدخل خط العرض، خط الطول (90 ±، 180 ±)."
++                    }
+                     searchFocused = false
+                 }
+                 .onChange(of: searchText) { _, value in
+--- a/Locus/Features/Map/RootView.swift
++++ b/Locus/Features/Map/RootView.swift
+@@ -138,7 +138,7 @@
+                     .font(.caption.weight(.semibold))
+                     .foregroundStyle(LocusTheme.accent)
+             } else if case .active = session.status, let sim = session.simulated {
+-                Text(String(format: "%.4f, %.4f", sim.latitude, sim.longitude))
++                Text(String(format: "%.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), sim.latitude, sim.longitude))
+                     .font(.caption.monospaced())
+                     .foregroundStyle(.secondary)
+                     .lineLimit(1)
+@@ -173,10 +173,10 @@
+                 VStack(alignment: .leading, spacing: 3) {
+                     Text("Nexora GPS").font(.headline)
+                     if let pin = session.pin {
+-                        Text(String(format: "%.5f, %.5f", pin.latitude, pin.longitude))
++                        Text(String(format: "%.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), pin.latitude, pin.longitude))
+                             .font(.caption.monospaced()).foregroundStyle(.secondary)
+                     } else {
+-                        Text("اختَر مكانًا على الخريطة أو ابحث عنه")
++                        Text("اختَر نقطة أو أدخل الإحداثيات مباشرة")
+                             .font(.caption).foregroundStyle(.secondary)
+                     }
+                 }
+--- a/Locus.xcodeproj/project.pbxproj
++++ b/Locus.xcodeproj/project.pbxproj
+@@ -380,7 +380,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Locus/Resources/Locus.entitlements;
+ 				CODE_SIGN_IDENTITY = "iPhone Developer";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 2;
++				CURRENT_PROJECT_VERSION = 3;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_BITCODE = NO;
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -391,7 +391,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/Vendor/idevice",
+ 				);
+-				MARKETING_VERSION = 0.2.0;
++				MARKETING_VERSION = 0.2.1;
+ 				OTHER_LDFLAGS = (
+ 					"$(inherited)",
+ 					"-lidevice_ffi",
+@@ -486,7 +486,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Locus/Resources/Locus.entitlements;
+ 				CODE_SIGN_IDENTITY = "iPhone Developer";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 2;
++				CURRENT_PROJECT_VERSION = 3;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_BITCODE = NO;
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -497,7 +497,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/Vendor/idevice",
+ 				);
+-				MARKETING_VERSION = 0.2.0;
++				MARKETING_VERSION = 0.2.1;
+ 				OTHER_LDFLAGS = (
+ 					"$(inherited)",
+ 					"-lidevice_ffi",
+--- /dev/null
++++ b/Precision-0.2.1.md
+@@ -0,0 +1,4 @@
++# Precision 0.2.1 candidate
++- Exact latitude and longitude are parsed as Double, validated, and passed to the existing device engine. Enter decimals as latitude, longitude (ASCII or Arabic comma); Arabic decimal digits and decimal point are normalized. Input and displayed coordinates support six decimal places. The displayed precision is not the same as GPS accuracy.
++- A fresh independent iOS reading must have reported horizontal accuracy no worse than 10 m and differ by no more than 5 m from the selected coordinate to mark a match. This is deliberately strict; weak or stale readings yield no confirmation. The five-meter criterion compares reported coordinates, not a guarantee that the real physical position is within five meters.
++- There is no guarantee that other apps accept developer-simulated coordinates. Device pairing, external application compatibility, and background behavior require a separate physical-device acceptance test.
+--- a/Tests/check_source.py
++++ b/Tests/check_source.py
+@@ -11,7 +11,7 @@
+   self.assertIn(d['UTImportedTypeDeclarations'][0]['UTTypeIdentifier'],read('Locus/Engine/PairingStore.swift'))
+   for f in ['project.yml','Locus.xcodeproj/project.pbxproj']:
+    self.assertIn('com.nexoraworks.gps',read(f))
+-   self.assertIn('0.2.0',read(f))
++   self.assertIn('0.2.1',read(f))
+  def test_real_engine_not_map_only(self):
+   s=read('Locus/Engine/LocationEngine.swift')
+   for call in ['tunnel_create_rppairing','remote_server_connect_rsd','location_simulation_new','location_simulation_set','location_simulation_clear']:
+@@ -45,6 +45,13 @@
+    self.assertIn(token,s)
+   self.assertIn('systemVerifier.verify(target:',read('Locus/Engine/SpoofSession.swift'))
+   self.assertIn('session.systemCheck.isMatch',read('Locus/Features/Map/RootView.swift'))
++ def test_precision_rules(self):
++  s=read('Locus/Engine/BackgroundKeepAlive.swift')
++  self.assertIn('maximumDistance: CLLocationDistance = 5',s)
++  self.assertIn('maximumAccuracy: CLLocationAccuracy = 10',s)
++  self.assertIn('ExactCoordinateInput',s)
++  self.assertIn('ExactCoordinateInput.parse(input)',read('Locus/Features/Map/MapHomeView.swift'))
++  self.assertIn('%.6f, %.6f',read('Locus/Features/Map/RootView.swift'))
+  def test_assets_and_plist(self):
+   for p in ROOT.rglob('*.plist'):
+    plistlib.loads(p.read_bytes())
+--- a/project.yml
++++ b/project.yml
+@@ -33,8 +33,8 @@
+       base:
+         PRODUCT_BUNDLE_IDENTIFIER: com.nexoraworks.gps
+         PRODUCT_NAME: Locus
+-        MARKETING_VERSION: "0.2.0"
+-        CURRENT_PROJECT_VERSION: "2"
++        MARKETING_VERSION: "0.2.1"
++        CURRENT_PROJECT_VERSION: "3"
+         INFOPLIST_FILE: Locus/Resources/Info.plist
+         CODE_SIGN_ENTITLEMENTS: Locus/Resources/Locus.entitlements
+         CODE_SIGN_STYLE: Automatic
