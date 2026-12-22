@@ -1,0 +1,283 @@
+name: Nexora GPS simulator UI QA (mock transport)
+on:
+  push:
+    branches: [qa/ios-simulator]
+    paths: [".github/workflows/ios-simulator.yml", "qa/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Reconstruct original device candidate and prepare simulator-only adapter
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git clone --no-checkout https://github.com/ChrisMack32/Locus.git native
+          git -C native checkout --detach bd0c1c39509ddc76ffe2c295624df903132b556f
+          git -C native apply --check "$PWD/nexora-gps.patch"
+          git -C native apply "$PWD/nexora-gps.patch"
+          python3 native/Tests/check_source.py
+          cat > /tmp/nexora_prepare_simulator.py <<'NEXORAPY'
+          """Modify only a throwaway simulator workspace; never the device build."""
+          from pathlib import Path
+          import sys
+          base=Path(sys.argv[1])
+          def edit(name,old,new):
+           p=base/name
+           s=p.read_text()
+           assert s.count(old)==1,(name,old[:60],s.count(old))
+           p.write_text(s.replace(old,new,1))
+          def write(name,content):
+           p=base/name
+           p.parent.mkdir(parents=True,exist_ok=True)
+           p.write_text(content)
+          write("Locus/Engine/LocationEngine.swift", """#if !targetEnvironment(simulator)
+          #error("Simulator-only adapter must never be built for an iPhone")
+          #endif
+          import Foundation
+          
+          enum LocationEngineError: LocalizedError {
+              case locationSet, locationClear, notActive
+              var errorDescription: String? {
+                  switch self {
+                  case .locationSet: return "QA simulated transport failure"
+                  case .locationClear: return "QA simulated clear failure"
+                  case .notActive: return "No active simulation session."
+                  }
+              }
+          }
+          
+          // An in-memory stand-in for the physical-device developer tunnel, not GPS.
+          enum LocationEngine {
+              private static var active = false
+              static var isSessionActive: Bool { active }
+              static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void,LocationEngineError> {
+                  guard !ProcessInfo.processInfo.arguments.contains("--qa-engine-fail"),
+                      latitude.isFinite, longitude.isFinite, abs(latitude) <= 90, abs(longitude) <= 180 else {
+                      return .failure(.locationSet)
+                  }
+                  active = true
+                  return .success(())
+              }
+              static func clear() -> Result<Void,LocationEngineError> {
+                  guard active else { return .failure(.notActive) }
+                  active = false
+                  return .success(())
+              }
+          }
+          """)
+          write("Locus/Engine/PairOnDeviceService.swift", """#if !targetEnvironment(simulator)
+          #error("Simulator-only pairing stand-in must not ship")
+          #endif
+          import Foundation
+          import SwiftUI
+          
+          @MainActor final class PairOnDeviceService: ObservableObject {
+              enum Phase: Equatable {
+                  case idle, advertising, deviceConnected, awaitingPIN(String), succeeded, failed(String)
+              }
+              @Published private(set) var phase: Phase = .idle
+              @Published private(set) var pin: String? = nil
+              var isBusy: Bool { false }
+              func start(pairingStore: PairingStore) { phase = .failed("Physical-device pairing is not available in Simulator.") }
+              func resetToIdle() { phase = .idle }
+              func acknowledgeFailure() { phase = .idle }
+          }
+          """)
+          edit("Locus/Engine/PairingStore.swift","    func refresh() {","""    func refresh() {
+                  if ProcessInfo.processInfo.arguments.contains("--qa-simulator") {
+                      hasPairingFile = true
+                      return
+                  }""")
+          p=base/'Locus/Support/LocalDevVPN.swift'
+          s=p.read_text()
+          a=s.index("    static var isConnected: Bool {"); b=s.index("    static func openInstalled()",a)
+          s=s[:a]+"""    static var isConnected: Bool {
+                  ProcessInfo.processInfo.arguments.contains("--qa-simulator")
+              }
+          
+          """+s[b:]
+          p.write_text(s)
+          # QA placeholder start avoids permission pop-ups on CI; app UI elsewhere is original.
+          edit("Locus/Engine/BackgroundKeepAlive.swift","    func start() {","""    func start() {
+                  if ProcessInfo.processInfo.arguments.contains("--qa-simulator") { return }""")
+          edit("Locus/Features/Map/RootView.swift","            Text(title)","            Text(title).accessibilityIdentifier(\"qa-location-status\")")
+          edit("Locus/Features/Map/RootView.swift","                        Text(String(format: \"%.5f, %.5f\", pin.latitude, pin.longitude))","                        Text(String(format: \"%.5f, %.5f\", pin.latitude, pin.longitude)).accessibilityIdentifier(\"qa-selected-coordinate\")")
+          edit("Locus/Features/Map/RootView.swift","            .disabled(session.isBusy || session.pin == nil)","            .accessibilityIdentifier(\"qa-activate\")\n            .disabled(session.isBusy || session.pin == nil)")
+          edit("Locus/Features/Map/RootView.swift","            .disabled(session.isBusy || !canRestore)","            .accessibilityIdentifier(\"qa-restore\")\n            .disabled(session.isBusy || !canRestore)")
+          edit("Locus/Features/Map/RootView.swift","        VStack(spacing: 12) {","""        VStack(spacing: 12) {
+                      Text("SIMULATOR QA — mock transport")
+                          .font(.caption2.weight(.semibold))
+                          .foregroundStyle(.orange)
+                          .accessibilityIdentifier("qa-mock-banner")""")
+          # XcodeGen builds an actual iOS simulator application and UI test bundle.
+          p=base/'project.yml'; s=p.read_text()
+          s += """
+                  OTHER_LDFLAGS[sdk=iphonesimulator*]:
+                    - "$(inherited)"
+            NexoraGPSUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources:
+                - path: TestsUI
+              dependencies:
+                - target: Locus
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: com.nexoraworks.gps.uitests
+                  SWIFT_VERSION: "5.0"
+          schemes:
+            NexoraGPSQA:
+              build:
+                targets:
+                  Locus: all
+                  NexoraGPSUITests: [test]
+              test:
+                targets:
+                  - NexoraGPSUITests
+          """
+          s=s.replace('        CODE_SIGN_ENTITLEMENTS: Locus/Resources/Locus.entitlements\n','')
+          s=s.replace('          - "-lidevice_ffi"\n','')
+          p.write_text(s)
+          NEXORAPY
+          python3 /tmp/nexora_prepare_simulator.py native
+          mkdir -p native/TestsUI
+          cat > native/TestsUI/NexoraGPSUITests.swift <<'NEXORASWIFT'
+          import XCTest
+          
+          final class NexoraGPSUITests: XCTestCase {
+              private func launch(fail: Bool = false) -> XCUIApplication {
+                  let app = XCUIApplication()
+                  continueAfterFailure = false
+                  app.launchArguments = ["--qa-simulator", "-locus.setupComplete", "YES"]
+                  if fail { app.launchArguments.append("--qa-engine-fail") }
+                  app.launch()
+                  XCTAssertTrue(app.staticTexts["qa-mock-banner"].waitForExistence(timeout: 30))
+                  return app
+              }
+              private func waitStatus(_ text: String, app: XCUIApplication) {
+                  let status = app.staticTexts["qa-location-status"]
+                  XCTAssertTrue(status.waitForExistence(timeout: 10))
+                  let expected = NSPredicate(format: "label == %@", text)
+                  expectation(for: expected, evaluatedWith: status)
+                  waitForExpectations(timeout: 10)
+              }
+              private func capture(_ name: String, app: XCUIApplication) {
+                  let a = XCTAttachment(screenshot: app.screenshot())
+                  a.name = name
+                  a.lifetime = .keepAlways
+                  add(a)
+              }
+              private func selectPoint(_ app: XCUIApplication) {
+                  // Tap the real MapKit surface, not a test-only coordinate setter.
+                  app.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.43)).tap()
+                  let pin = app.staticTexts["qa-selected-coordinate"]
+                  XCTAssertTrue(pin.waitForExistence(timeout: 12), "A selected coordinate must appear after tapping the map")
+                  XCTAssertTrue(app.buttons["qa-activate"].isEnabled)
+              }
+              func testSelectActivateAndRestore() {
+                  let app = launch()
+                  let activate = app.buttons["qa-activate"], restore = app.buttons["qa-restore"]
+                  XCTAssertTrue(activate.waitForExistence(timeout: 10))
+                  XCTAssertFalse(activate.isEnabled)
+                  XCTAssertFalse(restore.isEnabled)
+                  capture("01-idle", app: app)
+                  selectPoint(app)
+                  capture("02-selected", app: app)
+                  activate.tap()
+                  waitStatus("تم إرسال الموقع الافتراضي", app: app)
+                  XCTAssertTrue(restore.isEnabled)
+                  capture("03-active-mock", app: app)
+                  restore.tap()
+                  waitStatus("المحاكاة غير مفعّلة", app: app)
+                  XCTAssertFalse(restore.isEnabled)
+                  capture("04-restored", app: app)
+              }
+              func testTransportFailureDoesNotReportActive() {
+                  let app = launch(fail: true)
+                  selectPoint(app)
+                  app.buttons["qa-activate"].tap()
+                  let alert = app.alerts.firstMatch
+                  XCTAssertTrue(alert.waitForExistence(timeout: 10))
+                  XCTAssertTrue(alert.staticTexts["QA simulated transport failure"].exists)
+                  capture("05-transport-failure", app: app)
+                  XCTAssertNotEqual(app.staticTexts["qa-location-status"].label, "تم إرسال الموقع الافتراضي")
+              }
+          }
+          NEXORASWIFT
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          (cd native && xcodegen generate)
+          xcodebuild -version | tee artifacts/xcode.txt
+      - name: Choose actual iOS Simulator model and runtime
+        run: |
+          set -euo pipefail
+          xcrun simctl list -j devices available > artifacts/devices.json
+          xcrun simctl list -j runtimes > artifacts/runtimes.json
+          xcrun simctl list -j devicetypes > artifacts/devicetypes.json
+          python3 - <<'PY'
+          import json, subprocess, os
+          from pathlib import Path
+          records=json.loads(Path('artifacts/devices.json').read_text())['devices']
+          runtimes=json.loads(Path('artifacts/runtimes.json').read_text())['runtimes']
+          device_types=json.loads(Path('artifacts/devicetypes.json').read_text())['devicetypes']
+          ios=[r for r in runtimes if r.get('isAvailable') and 'iOS-' in r['identifier']]
+          assert ios, 'No iOS simulator runtime installed'
+          key=lambda r: tuple(int(v) for v in r['version'].split('.'))
+          ios.sort(key=key,reverse=True)
+          selected=None
+          for rt in ios:
+              exact=[d for d in records.get(rt['identifier'],[]) if d['name']=='iPhone 16']
+              if exact:
+                  selected=(rt,exact[0]['udid'],'iPhone 16')
+                  break
+              dt=next((d for d in device_types if d['name']=='iPhone 16'),None)
+              if dt:
+                  p=subprocess.run(['xcrun','simctl','create','Nexora QA iPhone 16',dt['identifier'],rt['identifier']],capture_output=True,text=True)
+                  if p.returncode==0:
+                      selected=(rt,p.stdout.strip(),'iPhone 16')
+                      break
+          if not selected:
+              for rt in ios:
+                  phone=next((d for d in records.get(rt['identifier'],[]) if d['name'].startswith('iPhone')),None)
+                  if phone:
+                      selected=(rt,phone['udid'],phone['name'])
+                      break
+          assert selected,'No usable iPhone simulator'
+          rt,udid,name=selected
+          Path('artifacts/device.txt').write_text(f'{name} / iOS {rt["version"]}\n{udid}\nMock developer transport; system GPS NOT tested.\n')
+          print(Path('artifacts/device.txt').read_text())
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write(f'SIM_UDID={udid}\n')
+          PY
+          SIM_UDID=$(sed -n 2p artifacts/device.txt)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+      - name: Run native iOS Simulator UI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project native/Locus.xcodeproj -scheme NexoraGPSQA \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath native/Build/Simulator \
+            -resultBundlePath "$PWD/qa-result.xcresult" \
+            -parallel-testing-enabled NO test | tee artifacts/xcodebuild.log
+      - name: Preserve actual simulator test results and screenshots
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p artifacts/screenshots
+          if [ -d qa-result.xcresult ]; then
+            xcrun xcresulttool get test-results summary --path qa-result.xcresult > artifacts/test-summary.json || true
+            xcrun xcresulttool export attachments --path qa-result.xcresult --output-path artifacts/screenshots || true
+          fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: NexoraGPS-simulator-evidence
+          path: artifacts
+          if-no-files-found: error
+          retention-days: 3
