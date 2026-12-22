@@ -1,0 +1,468 @@
+--- a/Build/build-unsigned-ipa.sh
++++ b/Build/build-unsigned-ipa.sh
+@@ -12,7 +12,7 @@
+ trap 'rm -rf "$stage"' EXIT
+ mkdir -p "$stage/Payload"
+ ditto Build/DerivedData/Build/Products/Release-iphoneos/Locus.app "$stage/Payload/Locus.app"
+-out="$PWD/Build/NexoraGPS-0.1.0-unsigned.ipa"
++out="$PWD/Build/NexoraGPS-0.2.0-unsigned.ipa"
+ rm -f "$out"
+ (cd "$stage" && /usr/bin/zip -qr "$out" Payload)
+ echo "$out (unsigned; do not claim it is installable)"
+--- a/Locus/Engine/BackgroundKeepAlive.swift
++++ b/Locus/Engine/BackgroundKeepAlive.swift
+@@ -15,7 +15,9 @@
+     }
+ 
+     func start() {
+-        manager.requestAlwaysAuthorization()
++        if manager.authorizationStatus == .notDetermined {
++            manager.requestWhenInUseAuthorization()
++        }
+         manager.startUpdatingLocation()
+     }
+ 
+@@ -23,7 +25,170 @@
+         manager.stopUpdatingLocation()
+     }
+ 
++    func requestBackgroundPermission() {
++        switch manager.authorizationStatus {
++        case .authorizedWhenInUse: manager.requestAlwaysAuthorization()
++        case .notDetermined: manager.requestWhenInUseAuthorization()
++        default: break
++        }
++    }
++
+     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+         lastKnownCoordinate = locations.last?.coordinate
+     }
+ }
++
++// A fix is only evidence of matching coordinates, never proof that other apps accept it.
++enum LocationFixAssessment: Equatable {
++    case unusable
++    case matches(Int)
++    case differs(Int)
++}
++
++enum LocationMatchPolicy {
++    static let maximumDistance: CLLocationDistance = 50
++    static let maximumAccuracy: CLLocationAccuracy = 65
++    static func validFix(_ fix: CLLocation, since: Date, now: Date) -> Bool {
++        CLLocationCoordinate2DIsValid(fix.coordinate) &&
++        fix.coordinate.latitude.isFinite && fix.coordinate.longitude.isFinite &&
++        fix.horizontalAccuracy.isFinite &&
++        fix.horizontalAccuracy >= 0 && fix.horizontalAccuracy <= maximumAccuracy &&
++        fix.timestamp >= since && fix.timestamp <= now.addingTimeInterval(2) &&
++        now.timeIntervalSince(fix.timestamp) <= 15
++    }
++    static func assess(_ fix: CLLocation, target: CLLocationCoordinate2D, since: Date, now: Date) -> LocationFixAssessment {
++        guard CLLocationCoordinate2DIsValid(target), validFix(fix, since: since, now: now) else { return .unusable }
++        let distance = fix.distance(from: CLLocation(latitude: target.latitude, longitude: target.longitude))
++        guard distance.isFinite else { return .unusable }
++        let rounded = Int(distance.rounded())
++        return distance <= maximumDistance ? .matches(rounded) : .differs(rounded)
++    }
++}
++
++enum SystemLocationCheck: Equatable {
++    case idle, checking, checkingRestore, matched(Int, Bool?), mismatch(Int), noFreshFix
++    case permissionRequired, approximateOnly, restoreObserved, restoreUncertain, engineInterrupted
++
++    var isMatch: Bool { if case .matched = self { return true }; return false }
++    var message: String {
++        switch self {
++        case .idle: return "لم يُتحقق من موقع النظام بعد"
++        case .checking: return "جاري قراءة موقع iOS المستقل عن محرك الإرسال…"
++        case .checkingRestore: return "جاري التحقق من إيقاف المحاكاة…"
++        case .matched(let meters, let simulated):
++            let source = simulated == true ? " (مصدر محاكاة)" : ""
++            return "قراءة iOS مطابقة، الفرق \(meters) م" + source
++        case .mismatch(let meters): return "قراءة iOS غير مطابقة؛ الفرق \(meters) م"
++        case .noFreshFix: return "تعذر الحصول على موقع حديث ودقيق؛ لا يوجد تأكيد"
++        case .permissionRequired: return "فعّل خدمات الموقع واسمح للتطبيق بقراءة الموقع"
++        case .approximateOnly: return "فعّل Precise Location للحصول على قراءة دقيقة"
++        case .restoreObserved: return "وصلت قراءة جديدة غير معلّمة كمحاكاة؛ تحقق من Maps"
++        case .restoreUncertain: return "الاستعادة غير مؤكدة؛ تحقق من Maps أو أعد تشغيل الهاتف"
++        case .engineInterrupted: return "انقطع الاتصال بمحرك المحاكاة؛ الموقع غير مؤكد"
++        }
++    }
++}
++
++@MainActor
++final class SystemLocationVerifier: NSObject, CLLocationManagerDelegate {
++    private enum Mode { case target(CLLocationCoordinate2D), restore }
++    private let manager = CLLocationManager()
++    private let update: (SystemLocationCheck) -> Void
++    private var mode: Mode?
++    private var began = Date()
++    private var timeoutTask: Task<Void, Never>?
++    private var lastMismatch: Int?
++
++    init(update: @escaping (SystemLocationCheck) -> Void) {
++        self.update = update
++        super.init()
++        manager.delegate = self
++        manager.desiredAccuracy = kCLLocationAccuracyBest
++        manager.distanceFilter = kCLDistanceFilterNone
++        manager.pausesLocationUpdatesAutomatically = false
++    }
++
++    func verify(target: CLLocationCoordinate2D) { start(.target(target)) }
++    func verifyRestore() { start(.restore) }
++
++    func cancel() {
++        mode = nil
++        timeoutTask?.cancel()
++        timeoutTask = nil
++        manager.stopUpdatingLocation()
++    }
++
++    private func start(_ requested: Mode) {
++        cancel()
++        mode = requested
++        began = Date()
++        lastMismatch = nil
++        switch requested {
++        case .target: update(.checking)
++        case .restore: update(.checkingRestore)
++        }
++        beginIfAuthorized()
++        guard mode != nil else { return }
++        timeoutTask = Task { [weak self] in
++            try? await Task.sleep(nanoseconds: 12_000_000_000)
++            guard !Task.isCancelled, let self, let mode = self.mode else { return }
++            if self.manager.authorizationStatus == .notDetermined { self.finish(.permissionRequired); return }
++            switch mode {
++            case .target:
++                if let meters = self.lastMismatch { self.finish(.mismatch(meters)) }
++                else { self.finish(.noFreshFix) }
++            case .restore: self.finish(.restoreUncertain)
++            }
++        }
++    }
++
++    private func beginIfAuthorized() {
++        guard mode != nil else { return }
++        switch manager.authorizationStatus {
++        case .notDetermined: manager.requestWhenInUseAuthorization()
++        case .authorizedAlways, .authorizedWhenInUse:
++            guard manager.accuracyAuthorization == .fullAccuracy else { finish(.approximateOnly); return }
++            manager.startUpdatingLocation()
++        case .denied, .restricted: finish(.permissionRequired)
++        @unknown default: finish(.permissionRequired)
++        }
++    }
++
++    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
++        beginIfAuthorized()
++    }
++
++    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
++        guard let mode else { return }
++        for fix in locations.reversed() {
++            switch mode {
++            case .target(let target):
++                switch LocationMatchPolicy.assess(fix, target: target, since: began, now: Date()) {
++                case .unusable: continue
++                case .matches(let meters):
++                    finish(.matched(meters, fix.sourceInformation?.isSimulatedBySoftware))
++                    return
++                case .differs(let meters): lastMismatch = meters
++                }
++            case .restore:
++                guard LocationMatchPolicy.validFix(fix, since: began, now: Date()) else { continue }
++                // A nil source cannot establish restoration. Even a non-simulated flag isn't proof of physical position.
++                if fix.sourceInformation?.isSimulatedBySoftware == false {
++                    finish(.restoreObserved)
++                    return
++                }
++            }
++        }
++    }
++
++    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
++        guard mode != nil else { return }
++        if (error as? CLError)?.code == .denied { finish(.permissionRequired) }
++        // Transient sensor errors wait for the scheduled deadline.
++    }
++
++    private func finish(_ result: SystemLocationCheck) {
++        cancel()
++        update(result)
++    }
++}
+--- a/Locus/Engine/SpoofSession.swift
++++ b/Locus/Engine/SpoofSession.swift
+@@ -78,6 +78,10 @@
+     @Published var lastError: String?
+     @Published var isBusy = false
+     @Published var joystickActive = false
++    @Published private(set) var systemCheck: SystemLocationCheck = .idle
++    private lazy var systemVerifier = SystemLocationVerifier { [weak self] result in
++        self?.systemCheck = result
++    }
+ 
+     @Published var favorites: [SavedPlace] = []
+     @Published var recents: [SavedPlace] = []
+@@ -119,6 +123,7 @@
+     }
+ 
+     func stop(pairing: PairingStore) {
++        systemVerifier.cancel()
+         permitsResend = false
+         routeTask?.cancel()
+         routeTask = nil
+@@ -134,6 +139,7 @@
+             simulated = nil
+             status = .idle
+             lastError = nil
++            systemVerifier.verifyRestore()
+             // Keep location updates running so the map puck / locate button
+             // can return to the real GPS fix (not the leftover pin).
+             locationKeeper.start()
+@@ -141,11 +147,12 @@
+             let warning = "Restore could not be confirmed. Restart iPhone and verify your physical position in Maps. " + error.localizedDescription
+             lastError = warning
+             status = .dropped(warning)
++            systemCheck = .restoreUncertain
+             postDropNotification(warning)
+         }
+     }
+ 
+-    /// Best-known real device coordinate (not the teleport pin).
++    /// Best-known system-provided coordinate; can be simulated while a test is active.
+     var realCoordinate: CLLocationCoordinate2D? {
+         locationKeeper.lastKnownCoordinate
+     }
+@@ -153,6 +160,15 @@
+     /// Start lightweight GPS updates for the map puck / locate button.
+     func startLocationUpdates() {
+         locationKeeper.start()
++    }
++
++    func requestBackgroundLocation() {
++        locationKeeper.requestBackgroundPermission()
++    }
++
++    func recheckSystemLocation() {
++        guard case .active = status, let target = simulated else { return }
++        systemVerifier.verify(target: target)
+     }
+ 
+     func startJoystick(pairing: PairingStore) {
+@@ -297,6 +313,11 @@
+     }
+ 
+     private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) {
++        let shouldVerify = markRecent || status != .active
++        if shouldVerify {
++            systemVerifier.cancel()
++            systemCheck = .checking
++        }
+         if status == .idle || status.isDropped {
+             status = .connecting
+         }
+@@ -319,10 +340,13 @@
+             locationKeeper.start()
+             startResend(pairing: pairing)
+             startHealth(pairing: pairing)
++            if shouldVerify { systemVerifier.verify(target: coordinate) }
+             if markRecent {
+                 pushRecent(coordinate)
+             }
+         case .failure(let error):
++            systemVerifier.cancel()
++            systemCheck = .engineInterrupted
+             lastError = error.localizedDescription
+             if simulated != nil {
+                 status = .dropped(error.localizedDescription)
+@@ -360,6 +384,8 @@
+                 if case .failure(let error) = result {
+                     let wasDropped = self.status.isDropped
+                     self.status = .dropped(error.localizedDescription)
++                    self.systemVerifier.cancel()
++                    self.systemCheck = .engineInterrupted
+                     if !wasDropped { self.postDropNotification(error.localizedDescription) }
+                 }
+             }
+--- a/Locus/Features/Map/MapHomeView.swift
++++ b/Locus/Features/Map/MapHomeView.swift
+@@ -6,7 +6,11 @@
+     @EnvironmentObject private var pairing: PairingStore
+ 
+     @StateObject private var search = PlaceSearchCompleter()
+-    @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
++    @State private var position: MapCameraPosition = .userLocation(fallback: .region(
++        MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 15, longitude: 0),
++                           latitudinalMeters: 12_000_000, longitudinalMeters: 12_000_000)
++    ))
++    @State private var lastVisibleRegion: MKCoordinateRegion?
+     @State private var searchText = ""
+     @FocusState private var searchFocused: Bool
+     @State private var routeStart: CLLocationCoordinate2D?
+@@ -105,6 +109,9 @@
+                 }
+                 .mapStyle(mapStyle)
+                 .mapControlVisibility(.hidden)
++                .onMapCameraChange(frequency: .onEnd) { context in
++                    lastVisibleRegion = context.region
++                }
+                 .onTapGesture { point in
+                     searchFocused = false
+                     guard !suppressNextMapTap, !isDraggingPin else { return }
+@@ -155,6 +162,8 @@
+         if drawMode {
+             drawnPath.append(coord)
+         } else {
++            // Freeze the current viewport before adding a pin; avoid automatic extreme zoom.
++            if let region = lastVisibleRegion { position = .region(region) }
+             session.pin = coord
+             pinPlaceName = nil
+             pinSelected = false
+--- a/Locus/Features/Map/RootView.swift
++++ b/Locus/Features/Map/RootView.swift
+@@ -57,7 +57,7 @@
+         case .connecting:
+             return .status("جاري الاتصال…")
+         case .active:
+-            return .status("تم إرسال الموقع الافتراضي")
++            return .status(session.systemCheck.isMatch ? "الموقع مطابق لقراءة iOS" : "تم إرسال الطلب؛ تحقق من الموقع")
+         case .reconnecting:
+             return .status("إعادة الاتصال…")
+         case .dropped(let reason):
+@@ -73,7 +73,7 @@
+             return LocusTheme.statusWarn
+         case .status:
+             switch session.status {
+-            case .active: return LocusTheme.statusGood
++            case .active: return session.systemCheck.isMatch ? LocusTheme.statusGood : LocusTheme.statusWarn
+             case .connecting, .reconnecting: return LocusTheme.statusWarn
+             case .dropped: return LocusTheme.statusBad
+             case .idle: return Color.primary.opacity(0.55)
+@@ -102,7 +102,7 @@
+         }
+         .onAppear { refreshTunnel() }
+         .onChange(of: scenePhase) { _, phase in
+-            if phase == .active { refreshTunnel() }
++            if phase == .active { refreshTunnel(); session.recheckSystemLocation() }
+         }
+         .onChange(of: session.status) { _, _ in
+             refreshTunnel()
+@@ -217,6 +217,15 @@
+             .buttonStyle(.bordered)
+             .tint(LocusTheme.danger)
+             .disabled(session.isBusy || !canRestore)
++            Text(session.systemCheck.message)
++                .font(.caption)
++                .foregroundStyle(session.systemCheck.isMatch ? LocusTheme.statusGood : Color.secondary)
++                .accessibilityIdentifier("system-location-verification")
++                .frame(maxWidth: .infinity, alignment: .leading)
++            if session.isSpoofing {
++                Button("إعادة التحقق من موقع iOS") { session.recheckSystemLocation() }
++                    .font(.caption.weight(.semibold))
++            }
+             if session.status.isDropped {
+                 Text("الموقع غير مؤكد. إذا تعذرت الاستعادة، أعد تشغيل الآيفون وتحقق من Maps.")
+                     .font(.caption).foregroundStyle(LocusTheme.statusWarn)
+--- a/Locus/Features/Settings/SettingsView.swift
++++ b/Locus/Features/Settings/SettingsView.swift
+@@ -94,6 +94,13 @@
+                     Text("Tunnel")
+                 } footer: {
+                     Text("Connect LocalDevVPN before teleporting. Default tunnel IP is 10.7.0.1. Start a spoof on Wi‑Fi first; it can keep working on cellular afterward.")
++                }
++
++                Section("صلاحيات الموقع") {
++                    Button("السماح بالعمل في الخلفية") { session.requestBackgroundLocation() }
++                    Text("فعّل Location Services وPrecise Location. للسماح بالعمل في تطبيقات أخرى، يمكن طلب Always عند الحاجة. الاقتران وLocalDevVPN مطلوبان للمحرك. قد تقبل التطبيقات أو ترفض المواقع المحاكاة.")
++                        .font(.footnote)
++                        .foregroundStyle(.secondary)
+                 }
+ 
+                 Section("Privacy") {
+--- a/Locus.xcodeproj/project.pbxproj
++++ b/Locus.xcodeproj/project.pbxproj
+@@ -380,7 +380,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Locus/Resources/Locus.entitlements;
+ 				CODE_SIGN_IDENTITY = "iPhone Developer";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 1;
++				CURRENT_PROJECT_VERSION = 2;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_BITCODE = NO;
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -391,7 +391,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/Vendor/idevice",
+ 				);
+-				MARKETING_VERSION = 0.1.0;
++				MARKETING_VERSION = 0.2.0;
+ 				OTHER_LDFLAGS = (
+ 					"$(inherited)",
+ 					"-lidevice_ffi",
+@@ -486,7 +486,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Locus/Resources/Locus.entitlements;
+ 				CODE_SIGN_IDENTITY = "iPhone Developer";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 1;
++				CURRENT_PROJECT_VERSION = 2;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_BITCODE = NO;
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -497,7 +497,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/Vendor/idevice",
+ 				);
+-				MARKETING_VERSION = 0.1.0;
++				MARKETING_VERSION = 0.2.0;
+ 				OTHER_LDFLAGS = (
+ 					"$(inherited)",
+ 					"-lidevice_ffi",
+--- a/Tests/check_source.py
++++ b/Tests/check_source.py
+@@ -11,7 +11,7 @@
+   self.assertIn(d['UTImportedTypeDeclarations'][0]['UTTypeIdentifier'],read('Locus/Engine/PairingStore.swift'))
+   for f in ['project.yml','Locus.xcodeproj/project.pbxproj']:
+    self.assertIn('com.nexoraworks.gps',read(f))
+-   self.assertIn('0.1.0',read(f))
++   self.assertIn('0.2.0',read(f))
+  def test_real_engine_not_map_only(self):
+   s=read('Locus/Engine/LocationEngine.swift')
+   for call in ['tunnel_create_rppairing','remote_server_connect_rsd','location_simulation_new','location_simulation_set','location_simulation_clear']:
+@@ -39,6 +39,12 @@
+   self.assertIn('pairable_host_accept(',read('Locus/Engine/PairOnDeviceService.swift'))
+   self.assertIn('Locus contributors',read('LICENSE'))
+   self.assertIn('Jackson Coxson',read('Vendor/idevice/LICENSE'))
++ def test_location_readback_is_independent(self):
++  s=read('Locus/Engine/BackgroundKeepAlive.swift')
++  for token in ['LocationMatchPolicy','manager.startUpdatingLocation()', 'maximumDistance', 'fix.timestamp >= since', 'fix.sourceInformation?.isSimulatedBySoftware','case .differs']:
++   self.assertIn(token,s)
++  self.assertIn('systemVerifier.verify(target:',read('Locus/Engine/SpoofSession.swift'))
++  self.assertIn('session.systemCheck.isMatch',read('Locus/Features/Map/RootView.swift'))
+  def test_assets_and_plist(self):
+   for p in ROOT.rglob('*.plist'):
+    plistlib.loads(p.read_bytes())
+--- /dev/null
++++ b/Verification-0.2.md
+@@ -0,0 +1,6 @@
++# Nexora GPS 0.2.0 — experimental system readback
++This source candidate adds a separate Core Location reader. The UI shows a confirmed coordinate match only if a fresh, sufficiently accurate system location is within 50 m of the target. An input command acknowledgement is not a location match. Stale fixes, unknown permission, reduced accuracy, and mismatches are not counted as success. After restore, an absent or software-simulated source is not treated as proof that real location returned. The app does not alter the simulated-source flag or bypass other apps' checks.
++
++A simulator test using a mock developer transport and Apple's XCTest location simulation tests the readback and UI only. Physical-device DVT transport, persistence while switching apps, Apple Maps, Google Maps and any other destination app need a separately signed iPhone test. Some apps may reject or cache simulated locations. No claim of universal compatibility.
++
++Permissions: user-approved Apple signing/provisioning; Developer Mode for local developer service; Local Network for on-device pairing; LocalDevVPN; precise location while using the app for verification; optional background/Always permission for continued testing when switching applications; Notifications only for connection warnings. Do not expose credentials or pairing files. Restore true location before navigation or emergency use.
+--- a/project.yml
++++ b/project.yml
+@@ -33,8 +33,8 @@
+       base:
+         PRODUCT_BUNDLE_IDENTIFIER: com.nexoraworks.gps
+         PRODUCT_NAME: Locus
+-        MARKETING_VERSION: "0.1.0"
+-        CURRENT_PROJECT_VERSION: "1"
++        MARKETING_VERSION: "0.2.0"
++        CURRENT_PROJECT_VERSION: "2"
+         INFOPLIST_FILE: Locus/Resources/Info.plist
+         CODE_SIGN_ENTITLEMENTS: Locus/Resources/Locus.entitlements
+         CODE_SIGN_STYLE: Automatic
