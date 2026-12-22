@@ -1,0 +1,42 @@
+name: Nexora GPS iOS candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [nexora-gps.patch, .github/workflows/ios-build.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Materialize reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout https://github.com/ChrisMack32/Locus.git native
+          git -C native checkout --detach bd0c1c39509ddc76ffe2c295624df903132b556f
+          echo "05e6f58f082ee9f866a60763debe9b016e003005d424ac227b8d459686a2b575  native/Vendor/idevice/libidevice_ffi.a" | shasum -a 256 -c -
+          git -C native apply --check "$PWD/nexora-gps.patch"
+          git -C native apply "$PWD/nexora-gps.patch"
+      - name: Run source checks and build ARM64 device app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          python3 native/Tests/check_source.py
+          bash native/Build/build-unsigned-ipa.sh
+          test -s native/Build/NexoraGPS-0.1.0-unsigned.ipa
+          unzip -t native/Build/NexoraGPS-0.1.0-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" native/Build/DerivedData/Build/Products/Release-iphoneos/Locus.app/Info.plist
+          /usr/bin/lipo -info native/Build/DerivedData/Build/Products/Release-iphoneos/Locus.app/Locus
+          shasum -a 256 native/Build/NexoraGPS-0.1.0-unsigned.ipa
+      - name: Retain unsigned test candidate only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: NexoraGPS-unsigned-device-candidate
+          path: native/Build/NexoraGPS-0.1.0-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 1

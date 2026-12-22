@@ -1,0 +1,720 @@
+--- /dev/null
++++ b/Build/build-unsigned-ipa.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++# Run on a Mac with Xcode 27 and iOS SDK installed.
++# Output is unsigned; it is NOT ready to install until properly signed.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++command -v xcodebuild >/dev/null || { echo "Xcode is required on macOS."; exit 2; }
++xcodebuild -project Locus.xcodeproj -scheme Locus -configuration Release \
++  -destination 'generic/platform=iOS' -derivedDataPath Build/DerivedData \
++  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
++test -d Build/DerivedData/Build/Products/Release-iphoneos/Locus.app
++stage="$(mktemp -d)"
++trap 'rm -rf "$stage"' EXIT
++mkdir -p "$stage/Payload"
++ditto Build/DerivedData/Build/Products/Release-iphoneos/Locus.app "$stage/Payload/Locus.app"
++out="$PWD/Build/NexoraGPS-0.1.0-unsigned.ipa"
++rm -f "$out"
++(cd "$stage" && /usr/bin/zip -qr "$out" Payload)
++echo "$out (unsigned; do not claim it is installable)"
+--- a/Locus/Engine/PairingStore.swift
++++ b/Locus/Engine/PairingStore.swift
+@@ -20,7 +20,7 @@
+                 types.append(t)
+             }
+         }
+-        if let custom = UTType("com.chrismack.locus.rppairing") {
++        if let custom = UTType("com.nexoraworks.gps.rppairing") {
+             types.append(custom)
+         }
+         return types
+--- a/Locus/Engine/SpoofSession.swift
++++ b/Locus/Engine/SpoofSession.swift
+@@ -82,6 +82,7 @@
+     @Published var favorites: [SavedPlace] = []
+     @Published var recents: [SavedPlace] = []
+ 
++    private var permitsResend = false
+     private var resendTimer: Timer?
+     private var healthTimer: Timer?
+     private var joystickTimer: Timer?
+@@ -105,6 +106,10 @@
+     }
+ 
+     func teleport(to coordinate: CLLocationCoordinate2D, pairing: PairingStore) {
++        guard CLLocationCoordinate2DIsValid(coordinate), coordinate.latitude.isFinite, coordinate.longitude.isFinite else {
++            lastError = "Invalid coordinates."
++            return
++        }
+         guard pairing.hasPairingFile else {
+             lastError = "Import an RPPairing file in Settings first."
+             return
+@@ -114,6 +119,7 @@
+     }
+ 
+     func stop(pairing: PairingStore) {
++        permitsResend = false
+         routeTask?.cancel()
+         routeTask = nil
+         stopJoystick()
+@@ -122,18 +128,20 @@
+         isBusy = true
+         let result = LocationEngine.clear()
+         isBusy = false
++        endBackground()
+         switch result {
+         case .success:
+             simulated = nil
+             status = .idle
+-            endBackground()
++            lastError = nil
+             // Keep location updates running so the map puck / locate button
+             // can return to the real GPS fix (not the leftover pin).
+             locationKeeper.start()
+         case .failure(let error):
+-            lastError = error.localizedDescription
+-            status = .dropped(error.localizedDescription)
+-            postDropNotification(error.localizedDescription)
++            let warning = "Restore could not be confirmed. Restart iPhone and verify your physical position in Maps. " + error.localizedDescription
++            lastError = warning
++            status = .dropped(warning)
++            postDropNotification(warning)
+         }
+     }
+ 
+@@ -208,6 +216,7 @@
+                     )
+                     let delay = stepMeters / speed
+                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
++                    guard !Task.isCancelled else { break }
+                     await MainActor.run {
+                         self.apply(coord, pairing: pairing, markRecent: false)
+                     }
+@@ -301,6 +310,7 @@
+         isBusy = false
+         switch result {
+         case .success:
++            permitsResend = true
+             simulated = coordinate
+             pin = coordinate
+             status = .active
+@@ -340,13 +350,18 @@
+         resendTimer?.invalidate()
+         resendTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
+             Task { @MainActor in
+-                guard let self, let sim = self.simulated else { return }
+-                _ = LocationEngine.set(
++                guard let self, self.permitsResend, let sim = self.simulated else { return }
++                let result = LocationEngine.set(
+                     latitude: sim.latitude,
+                     longitude: sim.longitude,
+                     pairingPath: pairing.pairingPath,
+                     deviceIP: TunnelConfig.targetIP
+                 )
++                if case .failure(let error) = result {
++                    let wasDropped = self.status.isDropped
++                    self.status = .dropped(error.localizedDescription)
++                    if !wasDropped { self.postDropNotification(error.localizedDescription) }
++                }
+             }
+         }
+     }
+@@ -360,7 +375,7 @@
+         healthTimer?.invalidate()
+         healthTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
+             Task { @MainActor in
+-                guard let self, let sim = self.simulated else { return }
++                guard let self, self.permitsResend, let sim = self.simulated else { return }
+                 if case .dropped = self.status {
+                     self.status = .reconnecting
+                     self.apply(sim, pairing: pairing, markRecent: false)
+@@ -415,7 +430,7 @@
+     private func postDropNotification(_ message: String) {
+         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+         let content = UNMutableNotificationContent()
+-        content.title = "Locus spoof dropped"
++        content.title = "Nexora GPS: connection interrupted"
+         content.body = message
+         content.sound = .default
+         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+--- a/Locus/Features/Map/MapHomeView.swift
++++ b/Locus/Features/Map/MapHomeView.swift
+@@ -86,7 +86,7 @@
+                         }
+                     }
+                     if let sim = session.simulated {
+-                        Annotation("Spoof", coordinate: sim) {
++                        Annotation("موقع الاختبار", coordinate: sim) {
+                             ZStack {
+                                 Circle().fill(LocusTheme.accent.opacity(0.25)).frame(width: 44, height: 44)
+                                 Circle().fill(LocusTheme.accent).frame(width: 14, height: 14)
+@@ -186,7 +186,7 @@
+         HStack(spacing: 10) {
+             Image(systemName: "magnifyingglass")
+                 .foregroundStyle(.secondary)
+-            TextField("Search places", text: $searchText)
++            TextField("ابحث عن مكان", text: $searchText)
+                 .textInputAutocapitalization(.words)
+                 .focused($searchFocused)
+                 .submitLabel(.search)
+@@ -209,7 +209,7 @@
+                 .accessibilityLabel("Clear and dismiss keyboard")
+             }
+             if searchFocused {
+-                Button("Done") {
++                Button("تم") {
+                     searchFocused = false
+                 }
+                 .font(.subheadline.weight(.semibold))
+@@ -252,15 +252,6 @@
+             chromeIconButton("square.3.layers.3d") {
+                 session.mapStyleIndex = (session.mapStyleIndex + 1) % 3
+             }
+-            chromeIconButton("point.topleft.down.to.point.bottomright.curvepath") {
+-                showRouteSheet = true
+-            }
+-            chromeIconButton(drawMode ? "pencil.tip.crop.circle.badge.minus" : "pencil.tip.crop.circle") {
+-                drawMode.toggle()
+-                if !drawMode { drawnPath.removeAll() }
+-            }
+-            .foregroundStyle(drawMode ? LocusTheme.accentSecondary : .primary)
+-
+             if session.pin != nil {
+                 chromeIconButton("star.circle") {
+                     if let pin = session.pin {
+--- a/Locus/Features/Map/RootView.swift
++++ b/Locus/Features/Map/RootView.swift
+@@ -1,4 +1,5 @@
+ import SwiftUI
++import CoreLocation
+ import NetworkExtension
+ 
+ struct RootView: View {
+@@ -26,7 +27,7 @@
+         .sheet(isPresented: $showPlaces) {
+             PlacesView()
+         }
+-        .alert("Locus", isPresented: Binding(
++        .alert("Nexora GPS", isPresented: Binding(
+             get: { session.lastError != nil },
+             set: { if !$0 { session.lastError = nil } }
+         )) {
+@@ -54,13 +55,13 @@
+         case .idle:
+             return tunnelConnected ? .notSpoofing : .connectVPN
+         case .connecting:
+-            return .status("Connecting…")
++            return .status("جاري الاتصال…")
+         case .active:
+-            return .status("Spoofing")
++            return .status("تم إرسال الموقع الافتراضي")
+         case .reconnecting:
+-            return .status("Reconnecting…")
++            return .status("إعادة الاتصال…")
+         case .dropped(let reason):
+-            return .status(reason.isEmpty ? "Disconnected" : "Disconnected — \(reason)")
++            return .status(reason.isEmpty ? "انقطع الاتصال" : "انقطع الاتصال؛ تحقّق من الموقع")
+         }
+     }
+ 
+@@ -82,8 +83,8 @@
+ 
+     private var title: String {
+         switch display {
+-        case .notSpoofing: return "Not Spoofing"
+-        case .connectVPN: return "Connect LocalDevVPN"
++        case .notSpoofing: return "المحاكاة غير مفعّلة"
++        case .connectVPN: return "اتصل بـ LocalDevVPN"
+         case .status(let text): return text
+         }
+     }
+@@ -162,116 +163,68 @@
+     @Binding var showPlaces: Bool
+ 
+     private let trayShape = RoundedRectangle(cornerRadius: 28, style: .continuous)
++    private var canRestore: Bool {
++        session.simulated != nil || session.status.isDropped || session.isSpoofing
++    }
+ 
+     var body: some View {
+         VStack(spacing: 12) {
+-            if session.joystickActive {
+-                JoystickPad { vector in
+-                    session.updateJoystick(vector: vector)
+-                }
+-                .frame(width: 148, height: 148)
+-                .frame(maxWidth: .infinity, alignment: .trailing)
+-            }
+-
+-            HStack(spacing: 8) {
+-                ForEach(TravelMode.allCases) { mode in
+-                    let selected = session.travelMode == mode
+-                    Button {
+-                        session.travelMode = mode
+-                    } label: {
+-                        Image(systemName: mode.icon)
+-                            .font(.body.weight(.semibold))
+-                            .foregroundStyle(selected ? .black : .primary)
+-                            .frame(width: 44, height: 40)
+-                            .background(
+-                                Capsule().fill(selected ? LocusTheme.accent : Color.primary.opacity(0.08))
+-                            )
+-                            .contentShape(Capsule())
++            HStack {
++                VStack(alignment: .leading, spacing: 3) {
++                    Text("Nexora GPS").font(.headline)
++                    if let pin = session.pin {
++                        Text(String(format: "%.5f, %.5f", pin.latitude, pin.longitude))
++                            .font(.caption.monospaced()).foregroundStyle(.secondary)
++                    } else {
++                        Text("اختَر مكانًا على الخريطة أو ابحث عنه")
++                            .font(.caption).foregroundStyle(.secondary)
+                     }
+-                    .buttonStyle(.plain)
+-                }
+-                Spacer(minLength: 0)
+-            }
+-
+-            HStack(spacing: 10) {
+-                trayIcon("gearshape.fill") { showSettings = true }
+-                trayIcon("star.fill") { showPlaces = true }
+-
+-                Button {
+-                    if session.joystickActive {
+-                        session.stopJoystick()
+-                    } else {
+-                        session.startJoystick(pairing: pairing)
+-                    }
+-                } label: {
+-                    HStack(spacing: 6) {
+-                        Image(systemName: "dot.circle.and.hand.point.up.left.fill")
+-                        Text(session.joystickActive ? "On" : "Joy")
+-                            .lineLimit(1)
+-                    }
+-                    .font(.subheadline.weight(.semibold))
+-                    .foregroundStyle(session.joystickActive ? .black : .primary)
+-                    .frame(maxWidth: .infinity)
+-                    .padding(.vertical, 12)
+-                    .background(
+-                        Capsule().fill(session.joystickActive ? LocusTheme.accentSecondary : Color.primary.opacity(0.08))
+-                    )
+-                    .contentShape(Capsule())
+-                }
+-                .buttonStyle(.plain)
+-
+-                if session.isSpoofing {
+-                    Button {
+-                        session.stop(pairing: pairing)
+-                    } label: {
+-                        Text("Stop")
+-                            .font(.subheadline.weight(.bold))
+-                            .foregroundStyle(.white)
+-                            .frame(minWidth: 72)
+-                            .padding(.vertical, 12)
+-                            .padding(.horizontal, 8)
+-                            .background(Capsule().fill(LocusTheme.danger))
+-                            .contentShape(Capsule())
+-                    }
+-                    .buttonStyle(.plain)
+-                } else {
+-                    Button {
+-                        guard let pin = session.pin else {
+-                            session.lastError = "Tap the map to drop a pin first."
+-                            return
+-                        }
+-                        session.teleport(to: pin, pairing: pairing)
+-                    } label: {
+-                        Text("Teleport")
+-                            .font(.subheadline.weight(.bold))
+-                            .foregroundStyle(.black)
+-                            .frame(minWidth: 96)
+-                            .padding(.vertical, 12)
+-                            .padding(.horizontal, 10)
+-                            .background(Capsule().fill(LocusTheme.accent))
+-                            .contentShape(Capsule())
+-                    }
+-                    .buttonStyle(.plain)
+-                    .disabled(session.isBusy)
+-                }
++                }
++                Spacer()
++                Button { showPlaces = true } label: {
++                    Image(systemName: "star.fill").frame(width: 44, height: 44)
++                }.buttonStyle(.plain).accessibilityLabel("الأماكن المحفوظة")
++                Button { showSettings = true } label: {
++                    Image(systemName: "gearshape.fill").frame(width: 44, height: 44)
++                }.buttonStyle(.plain).accessibilityLabel("الإعدادات")
++            }
++            Button {
++                guard let pin = session.pin, CLLocationCoordinate2DIsValid(pin) else {
++                    session.lastError = "اختَر موقعًا صحيحًا أولًا."
++                    return
++                }
++                guard pairing.hasPairingFile else { showSettings = true; return }
++                guard LocalDevVPN.isConnected else {
++                    session.lastError = "اتصل بـ LocalDevVPN ثم أعد المحاولة."
++                    return
++                }
++                session.teleport(to: pin, pairing: pairing)
++            } label: {
++                Label("تفعيل الموقع المحدد", systemImage: "location.fill")
++                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
++            }
++            .buttonStyle(.borderedProminent)
++            .tint(LocusTheme.accent)
++            .foregroundStyle(.black)
++            .disabled(session.isBusy || session.pin == nil)
++
++            Button {
++                session.stop(pairing: pairing)
++            } label: {
++                Label("استعادة الموقع الحقيقي", systemImage: "arrow.counterclockwise")
++                    .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
++            }
++            .buttonStyle(.bordered)
++            .tint(LocusTheme.danger)
++            .disabled(session.isBusy || !canRestore)
++            if session.status.isDropped {
++                Text("الموقع غير مؤكد. إذا تعذرت الاستعادة، أعد تشغيل الآيفون وتحقق من Maps.")
++                    .font(.caption).foregroundStyle(LocusTheme.statusWarn)
+             }
+         }
+         .padding(14)
+         .locusGlass(.regular, in: trayShape)
+-        // Whole tray absorbs taps so near-misses don't fall through to the map.
+         .contentShape(trayShape)
+-    }
+-
+-    private func trayIcon(_ systemName: String, action: @escaping () -> Void) -> some View {
+-        Button(action: action) {
+-            Image(systemName: systemName)
+-                .font(.body.weight(.semibold))
+-                .foregroundStyle(.primary)
+-                .frame(width: 44, height: 44)
+-                .background(Circle().fill(Color.primary.opacity(0.08)))
+-                .contentShape(Circle())
+-        }
+-        .buttonStyle(.plain)
+     }
+ }
+ 
+--- a/Locus/Features/Settings/SettingsView.swift
++++ b/Locus/Features/Settings/SettingsView.swift
+@@ -105,7 +105,7 @@
+                 Section("About") {
+                     LabeledContent("Version", value: appVersion)
+                     LabeledContent("Engine", value: "idevice DVT location simulation")
+-                    Text("Locus is free and open source (MIT). Location injection uses the MIT-licensed idevice FFI.")
++                    Text("Nexora GPS is based on Locus (MIT). The idevice FFI is MIT-licensed. For authorized location testing.")
+                         .font(.footnote)
+                         .foregroundStyle(.secondary)
+                 }
+--- a/Locus/Features/Setup/SetupFlowView.swift
++++ b/Locus/Features/Setup/SetupFlowView.swift
+@@ -96,7 +96,7 @@
+             )
+             .ignoresSafeArea()
+         }
+-        .alert("Locus", isPresented: Binding(
++        .alert("Nexora GPS", isPresented: Binding(
+             get: { session.lastError != nil },
+             set: { if !$0 { session.lastError = nil } }
+         )) {
+@@ -182,7 +182,7 @@
+                     .scaleEffect(appear ? 1 : 0.85)
+ 
+                 VStack(spacing: 10) {
+-                    Text("Locus")
++                    Text("Nexora GPS")
+                         .font(.system(size: 48, weight: .bold, design: .rounded))
+                         .tracking(-0.5)
+ 
+@@ -223,8 +223,8 @@
+                 Text("Connect this iPhone")
+                     .font(.title.weight(.bold))
+                 Text(supportsOnDevicePairing
+-                     ? "Locus needs a one-time pairing so it can set your location. You’ll confirm a short code in Settings."
+-                     : "Import a pairing file from your computer — Locus uses it to set your location securely on this device.")
++                     ? "Nexora GPS needs a one-time pairing (the host is called Locus) so it can set your location. You’ll confirm a short code in Settings."
++                     : "Import a pairing file from your computer — Nexora GPS uses it to set your location securely on this device.")
+                     .font(.subheadline)
+                     .foregroundStyle(.secondary)
+                     .fixedSize(horizontal: false, vertical: true)
+@@ -273,7 +273,7 @@
+     private var importPairingCard: some View {
+         VStack(alignment: .leading, spacing: 14) {
+             stepRow(1, "On a Mac, run idevice_pair and create an RPPairing file.")
+-            stepRow(2, "AirDrop / Share into Locus, or copy the plist text.")
++            stepRow(2, "AirDrop / Share into Nexora GPS, or copy the plist text.")
+             stepRow(3, "Tap Import, or Paste from clipboard if the picker doesn’t work (LiveContainer).")
+         }
+         .padding(18)
+@@ -311,8 +311,8 @@
+                         .font(.title.weight(.bold))
+ 
+                     Text(localDevVPNInstalled
+-                         ? "LocalDevVPN is installed. Open it to turn on the private tunnel Locus needs, then come back here."
+-                         : "LocalDevVPN creates a private tunnel Locus uses to talk to your phone’s location system. Install it, turn it on, then you’re ready to teleport.")
++                         ? "LocalDevVPN is installed. Open it to turn on the private tunnel Nexora GPS needs, then come back here."
++                         : "LocalDevVPN creates a private tunnel Nexora GPS uses to talk to your phone’s location system. Install it, turn it on, then you’re ready to teleport.")
+                         .font(.body)
+                         .foregroundStyle(.secondary)
+                         .multilineTextAlignment(.center)
+@@ -322,7 +322,7 @@
+                 VStack(alignment: .leading, spacing: 12) {
+                     if localDevVPNInstalled {
+                         tipRow(systemImage: "checkmark.circle.fill", title: "Installed", detail: "LocalDevVPN is on this iPhone.")
+-                        tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Tap below to open it and start the tunnel. You’ll bounce back to Locus.")
++                        tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Tap below to open it and start the tunnel. You’ll bounce back to Nexora GPS.")
+                     } else {
+                         tipRow(systemImage: "arrow.down.app.fill", title: "Install", detail: "Get LocalDevVPN from the App Store.")
+                         tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Open it and turn the VPN on. Leave the default IP alone.")
+--- a/Locus/Resources/Info.plist
++++ b/Locus/Resources/Info.plist
+@@ -5,7 +5,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>Locus</string>
++	<string>Nexora GPS</string>
+ 	<key>CFBundleExecutable</key>
+ 	<string>$(EXECUTABLE_NAME)</string>
+ 	<key>CFBundleIdentifier</key>
+@@ -39,11 +39,11 @@
+ 		<string>UIInterfaceOrientationLandscapeRight</string>
+ 	</array>
+ 	<key>NSLocationWhenInUseUsageDescription</key>
+-	<string>Locus uses your real location so you can aim the map and return home after teleporting.</string>
++	<string>Nexora GPS uses location for the map and to verify your test position.</string>
+ 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+-	<string>Locus keeps a light location session alive so simulated GPS can stay active in the background.</string>
++	<string>Nexora GPS keeps the developer location test running in the background until you restore physical location.</string>
+ 	<key>NSLocalNetworkUsageDescription</key>
+-	<string>Locus uses the local network to advertise as a pairable host (iOS 27 pairing) and to reach the developer tunnel (LocalDevVPN) for GPS override.</string>
++	<string>Nexora GPS connects to the developer service on this same iPhone for authorized location simulation.</string>
+ 	<key>NSBonjourServices</key>
+ 	<array>
+ 		<string>_remotepairing._tcp</string>
+@@ -95,7 +95,7 @@
+ 			<key>UTTypeDescription</key>
+ 			<string>Remote Pairing File</string>
+ 			<key>UTTypeIdentifier</key>
+-			<string>com.chrismack.locus.rppairing</string>
++			<string>com.nexoraworks.gps.rppairing</string>
+ 			<key>UTTypeTagSpecification</key>
+ 			<dict>
+ 				<key>public.filename-extension</key>
+@@ -117,10 +117,10 @@
+ 	<array>
+ 		<dict>
+ 			<key>CFBundleURLName</key>
+-			<string>com.chrismack.locus</string>
++			<string>com.nexoraworks.gps</string>
+ 			<key>CFBundleURLSchemes</key>
+ 			<array>
+-				<string>locus</string>
++				<string>nexoragps</string>
+ 			</array>
+ 		</dict>
+ 	</array>
+--- a/Locus/Support/LocalDevVPN.swift
++++ b/Locus/Support/LocalDevVPN.swift
+@@ -6,8 +6,8 @@
+     static let appStoreURL = URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!
+     static let detectURL = URL(string: "localdevvpn://")!
+ 
+-    /// Starts the tunnel, then returns to Locus via `locus://`.
+-    static let enableURL = URL(string: "localdevvpn://enable?scheme=locus")!
++    /// Starts the tunnel, then returns to Locus via `nexoragps://`.
++    static let enableURL = URL(string: "localdevvpn://enable?scheme=nexoragps")!
+ 
+     static var isInstalled: Bool {
+         UIApplication.shared.canOpenURL(detectURL)
+--- a/Locus.xcodeproj/project.pbxproj
++++ b/Locus.xcodeproj/project.pbxproj
+@@ -380,7 +380,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Locus/Resources/Locus.entitlements;
+ 				CODE_SIGN_IDENTITY = "iPhone Developer";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 4;
++				CURRENT_PROJECT_VERSION = 1;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_BITCODE = NO;
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -391,7 +391,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/Vendor/idevice",
+ 				);
+-				MARKETING_VERSION = 1.0.3;
++				MARKETING_VERSION = 0.1.0;
+ 				OTHER_LDFLAGS = (
+ 					"$(inherited)",
+ 					"-lidevice_ffi",
+@@ -404,7 +404,7 @@
+ 					"-lc++",
+ 					"-lz",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = com.chrismack.locus;
++				PRODUCT_BUNDLE_IDENTIFIER = com.nexoraworks.gps;
+ 				PRODUCT_NAME = Locus;
+ 				SDKROOT = iphoneos;
+ 				SUPPORTS_MACCATALYST = NO;
+@@ -486,7 +486,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Locus/Resources/Locus.entitlements;
+ 				CODE_SIGN_IDENTITY = "iPhone Developer";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 4;
++				CURRENT_PROJECT_VERSION = 1;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_BITCODE = NO;
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -497,7 +497,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/Vendor/idevice",
+ 				);
+-				MARKETING_VERSION = 1.0.3;
++				MARKETING_VERSION = 0.1.0;
+ 				OTHER_LDFLAGS = (
+ 					"$(inherited)",
+ 					"-lidevice_ffi",
+@@ -510,7 +510,7 @@
+ 					"-lc++",
+ 					"-lz",
+ 				);
+-				PRODUCT_BUNDLE_IDENTIFIER = com.chrismack.locus;
++				PRODUCT_BUNDLE_IDENTIFIER = com.nexoraworks.gps;
+ 				PRODUCT_NAME = Locus;
+ 				SDKROOT = iphoneos;
+ 				SUPPORTS_MACCATALYST = NO;
+--- /dev/null
++++ b/README-NEXORA.md
+@@ -0,0 +1,51 @@
++# Nexora GPS 0.1.0 — مرشح مصدر غير معتمد
++
++تطبيق SwiftUI أصلي لاختبار الموقع على iPhone 16 و iOS 27.3. هذا مشروع Xcode، **ليس ملف تثبيت IPA**، ولم يُبْنَ أو يُختبر على آيفون فعلي. لا توجد نسخة معتمدة أو منشورة.
++
++## ما تم تطويره
++
++- شاشة خريطة واختيار نقطة أو البحث عن عنوان.
++- زر عربي لتفعيل الموقع المختار عبر محرك DVT (وليس تغيير دبوس العرض فقط)، وزر استعادة الموقع الحقيقي.
++- حالة تفصل بين إرسال المحاكاة وانقطاع الاتصال؛ المحاكاة غير مؤكدة إلى أن يُختبر الموقع من تطبيق مستقل.
++- إيقاف إعادة الإرسال تلقائيًا عند الاستعادة، وإظهار تحذير واضح إذا تعذر التأكد من الاستعادة.
++- هوية مخصصة Nexora GPS، مع عدم تغيير مشروع Locus الأصلي.
++- لا خادم خاص، ولا اشتراك، ولا تسجيل حساب داخل هذا المصدر. لم يتم التحقق من اعتمادياته على الهاتف بعد.
++
++## المصدر
++
++مبني على Locus بترخيص MIT:
++https://github.com/ChrisMack32/Locus
++Commit: bd0c1c39509ddc76ffe2c295624df903132b556f
++المكتبة الأصلية المرفقة idevice FFI لم تتغير. تم الاحتفاظ بالرخص الأصلية؛ ليست هذه برمجة من الصفر.
++اسم المضيف الذي يظهر أثناء اقتران iOS هو Locus كما في المحرك الأصلي. التطبيق في شاشة الهاتف اسمه Nexora GPS.
++
++## البناء والتثبيت (غير منفّذ)
++
++1. macOS مع Xcode 27 (و SDK iOS مناسب).
++2. افتح Locus.xcodeproj، واختر مخطط Locus.
++3. اضبط Apple Developer Team الصحيح ووقّع التطبيق. لا تُشارك شهادة التوقيع أو كلمة مرور حسابك.
++4. ابنِ التطبيق للآيفون. يمكن استخدام Build/build-unsigned-ipa.sh لإنشاء IPA غير موقّع أولًا؛ هذا السكربت لم يُنفذ هنا.
++5. التثبيت والتوزيع يحتاجان توقيعًا مقبولًا من Apple. لا توجد خدمة مدفوعة أو نشر متجر تم تفعيله.
++
++على iOS 27+ يصف المحرك الأصلي اقترانًا على الآيفون نفسه بعد تثبيت التطبيق؛ لا يحتاج الكمبيوتر أثناء الاستخدام اليومي. يتطلب Developer Mode و LocalDevVPN وإعدادًا أوليًا على Wi-Fi. هذا التوافق المعلن لم يُتحقق عمليًا على iOS 27.3 لهذا المرشح. تفعيل Developer Mode يقلل بعض وسائل حماية الجهاز، لذلك اختبر فقط على جهاز تملكه وتوافق على إعداداته، وأطفئه عند انتهاء الاختبار إذا لم تعد تحتاجه. اتبع تعليمات الاقتران داخل التطبيق على الجهاز. لا ترسل ملفات الاقتران أو رموز الاقتران لأحد.
++
++مرجع Apple بشأن وضع المطوّر:
++https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device
++
++## اختبار القبول الإلزامي على iPhone 16 / iOS 27.3 (لم يُنفذ)
++
++- تثبيت حزمة موقعة والتأكد من ظهور اسم Nexora GPS.
++- فتح التطبيق وإتمام الاقتران المحلي والاتصال.
++- فتح Apple Maps وتسجيل الموقع الحقيقي قبل التشغيل.
++- اختيار موقع اختبار بعيد ثم الضغط على تفعيل الموقع المحدد؛ الانتقال إلى Maps والضغط على زر موقعي والتحقق من أن موقع النظام يطابق النقطة المختارة.
++- اختبار قراءة الموقع في تطبيق اختبار مستقل تملكه أو لديك إذن لاختباره، وليس الاكتفاء بخريطة Nexora GPS.
++- اختبار انتقال التطبيق للخلفية وعند قفل الشاشة ثم العودة، وفقدان الاتصال والاستعادة.
++- الضغط على استعادة الموقع الحقيقي، والتحقق مرة أخرى من النقطة الزرقاء في Apple Maps. عند فشل الاستعادة، إعادة تشغيل الآيفون والتحقق من موقعه قبل التنقل أو طلب المساعدة.
++- حساب تطبيق الوجهة قد يميز موقع الاختبار؛ لا ضمان أن التطبيقات جميعها تقبل الموقع.
++
++## الفحوص التي تمت في Linux
++
++ستة فحوص مصدرية في Tests/check_source.py نجحت؛ فحص تركيب سبعة ملفات Swift معدلة باستخدام محلل نحوي نجح؛ فحص صيغة سكربت البناء نجح؛ الملف الثنائي المورد مطابق للمصدر الأصلي (SHA-256).
++هذه فحوص شكلية ومصدرية فقط، وليست اختبارات Swift/Xcode أو تشغيل GPS. لم يتوفر Xcode أو جهاز iOS للتحقق من البناء أو النتائج الفعلية.
++
++استخدم التطبيق لاختبار التطبيقات وخدمات الموقع التي تملك إذنًا لاختبارها. استعد الموقع الحقيقي قبل التنقل، وطلب الخدمات أو التواصل مع خدمات الطوارئ. لا تستخدم الموقع المحاكى لتضليل الآخرين أو لتجاوز متطلبات الحضور أو الأمان.
+--- /dev/null
++++ b/Tests/check_source.py
+@@ -0,0 +1,47 @@
++import json, plistlib, re, unittest
++from pathlib import Path
++ROOT=Path(__file__).resolve().parent.parent
++read=lambda p:(ROOT/p).read_text()
++class SourceChecks(unittest.TestCase):
++ def test_identity(self):
++  d=plistlib.loads((ROOT/'Locus/Resources/Info.plist').read_bytes())
++  self.assertEqual(d['CFBundleDisplayName'],'Nexora GPS')
++  self.assertEqual(d['CFBundleURLTypes'][0]['CFBundleURLSchemes'],['nexoragps'])
++  self.assertIn('scheme=nexoragps',read('Locus/Support/LocalDevVPN.swift'))
++  self.assertIn(d['UTImportedTypeDeclarations'][0]['UTTypeIdentifier'],read('Locus/Engine/PairingStore.swift'))
++  for f in ['project.yml','Locus.xcodeproj/project.pbxproj']:
++   self.assertIn('com.nexoraworks.gps',read(f))
++   self.assertIn('0.1.0',read(f))
++ def test_real_engine_not_map_only(self):
++  s=read('Locus/Engine/LocationEngine.swift')
++  for call in ['tunnel_create_rppairing','remote_server_connect_rsd','location_simulation_new','location_simulation_set','location_simulation_clear']:
++   self.assertIn(call+'(',s)
++   self.assertIn(call,read('Vendor/idevice/idevice.h'))
++  self.assertTrue((ROOT/'Vendor/idevice/libidevice_ffi.a').read_bytes().startswith(b'!<arch>\n'))
++ def test_ui_calls_engine(self):
++  ui=read('Locus/Features/Map/RootView.swift')
++  self.assertIn('session.teleport(to: pin, pairing: pairing)',ui)
++  self.assertIn('session.stop(pairing: pairing)',ui)
++  self.assertIn('session.status.isDropped',ui)
++  session=read('Locus/Engine/SpoofSession.swift')
++  self.assertIn('CLLocationCoordinate2DIsValid(coordinate)',session)
++  self.assertIn('LocationEngine.set(',session)
++ def test_stop_guard(self):
++  s=read('Locus/Engine/SpoofSession.swift')
++  stop=s.split('func stop(pairing: PairingStore)',1)[1].split('/// Best-known',1)[0]
++  for token in ['permitsResend = false','stopResend()','stopHealth()','LocationEngine.clear()','endBackground()','Restore could not be confirmed']:
++   self.assertIn(token,stop)
++  self.assertLess(stop.index('permitsResend = false'),stop.index('LocationEngine.clear()'))
++  self.assertGreaterEqual(s.count('self.permitsResend, let sim'),2)
++ def test_pairing_and_licenses(self):
++  d=plistlib.loads((ROOT/'Locus/Resources/Info.plist').read_bytes())
++  self.assertIn('_remotepairing-pairable-host._tcp',d['NSBonjourServices'])
++  self.assertIn('pairable_host_accept(',read('Locus/Engine/PairOnDeviceService.swift'))
++  self.assertIn('Locus contributors',read('LICENSE'))
++  self.assertIn('Jackson Coxson',read('Vendor/idevice/LICENSE'))
++ def test_assets_and_plist(self):
++  for p in ROOT.rglob('*.plist'):
++   plistlib.loads(p.read_bytes())
++  for p in ROOT.rglob('*.json'):
++   json.loads(p.read_text())
++if __name__=='__main__': unittest.main(verbosity=2)
+--- /dev/null
++++ b/Vendor/idevice/LICENSE
+@@ -0,0 +1,7 @@
++Copyright 2026 Jackson Coxson
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+--- a/project.yml
++++ b/project.yml
+@@ -31,10 +31,10 @@
+         buildPhase: none
+     settings:
+       base:
+-        PRODUCT_BUNDLE_IDENTIFIER: com.chrismack.locus
++        PRODUCT_BUNDLE_IDENTIFIER: com.nexoraworks.gps
+         PRODUCT_NAME: Locus
+-        MARKETING_VERSION: "1.0.3"
+-        CURRENT_PROJECT_VERSION: "4"
++        MARKETING_VERSION: "0.1.0"
++        CURRENT_PROJECT_VERSION: "1"
+         INFOPLIST_FILE: Locus/Resources/Info.plist
+         CODE_SIGN_ENTITLEMENTS: Locus/Resources/Locus.entitlements
+         CODE_SIGN_STYLE: Automatic
