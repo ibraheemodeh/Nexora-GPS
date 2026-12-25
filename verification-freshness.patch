@@ -1,0 +1,38 @@
+diff --git a/Locus/Engine/BackgroundKeepAlive.swift b/Locus/Engine/BackgroundKeepAlive.swift
+--- a/Locus/Engine/BackgroundKeepAlive.swift
++++ b/Locus/Engine/BackgroundKeepAlive.swift
+@@ -66,7 +66,7 @@
+ }
+ 
+ enum SystemLocationCheck: Equatable {
+-    case idle, checking, checkingRestore, matched(Int, Bool?), mismatch(Int), noFreshFix
++    case idle, checking, checkingRestore, matched(Int, Bool?), mismatch(Int), noFreshFix, movingUnverified
+     case permissionRequired, approximateOnly, restoreObserved, restoreUncertain, engineInterrupted
+ 
+     var isMatch: Bool { if case .matched = self { return true }; return false }
+@@ -80,6 +80,7 @@
+             return "قراءة iOS مطابقة، الفرق \(meters) م" + source
+         case .mismatch(let meters): return "قراءة iOS غير مطابقة؛ الفرق \(meters) م"
+         case .noFreshFix: return "تعذر الحصول على موقع حديث ودقيق؛ لا يوجد تأكيد"
++        case .movingUnverified: return "تغيّر موقع الاختبار؛ أعد التحقق من قراءة iOS عند التوقف"
+         case .permissionRequired: return "فعّل خدمات الموقع واسمح للتطبيق بقراءة الموقع"
+         case .approximateOnly: return "فعّل Precise Location للحصول على قراءة دقيقة"
+         case .restoreObserved: return "وصلت قراءة جديدة غير معلّمة كمحاكاة؛ تحقق من Maps"
+diff --git a/Locus/Engine/SpoofSession.swift b/Locus/Engine/SpoofSession.swift
+--- a/Locus/Engine/SpoofSession.swift
++++ b/Locus/Engine/SpoofSession.swift
+@@ -314,10 +314,10 @@
+ 
+     private func apply(_ coordinate: CLLocationCoordinate2D, pairing: PairingStore, markRecent: Bool) {
+         let shouldVerify = markRecent || status != .active
+-        if shouldVerify {
+-            systemVerifier.cancel()
+-            systemCheck = .checking
+-        }
++        // A previous verification belongs to the previous coordinate. Do not
++        // display it for a new route/joystick point or accept a pending old fix.
++        systemVerifier.cancel()
++        systemCheck = shouldVerify ? .checking : .movingUnverified
+         if status == .idle || status.isDropped {
+             status = .connecting
+         }
