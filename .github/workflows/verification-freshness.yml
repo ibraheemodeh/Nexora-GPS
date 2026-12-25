@@ -1,0 +1,423 @@
+name: Nexora GPS isolated verification freshness QA
+on:
+  push:
+    branches: [candidate/verification-freshness]
+    paths: [".github/workflows/verification-freshness.yml", "verification-freshness.patch"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-and-simulator:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Reconstruct precise device candidate
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          git clone --no-checkout https://github.com/ChrisMack32/Locus.git native
+          git -C native checkout --detach bd0c1c39509ddc76ffe2c295624df903132b556f
+          git -C native apply --check "$PWD/nexora-gps.patch"
+          git -C native apply "$PWD/nexora-gps.patch"
+          git -C native apply --check "$PWD/nexora-v02.patch"
+          git -C native apply "$PWD/nexora-v02.patch"
+          git -C native apply --check "$PWD/nexora-v021.patch"
+          git -C native apply "$PWD/nexora-v021.patch"
+          git -C native apply --check "$PWD/verification-freshness.patch"
+          git -C native apply "$PWD/verification-freshness.patch"
+          python3 - <<'FRESHNESS'
+          from pathlib import Path
+          source=Path("native/Locus/Engine/SpoofSession.swift").read_text()
+          block=source.split("private func apply(",1)[1].split("private func tickJoystick(",1)[0]
+          assert "systemVerifier.cancel()\n        systemCheck = shouldVerify ? .checking : .movingUnverified" in block.split("let result = LocationEngine.set(",1)[0]
+          print("Verification freshness source guard passed")
+          FRESHNESS
+          python3 native/Tests/check_source.py
+          xcodebuild -version | tee artifacts/xcode.txt
+          bash native/Build/build-unsigned-ipa.sh
+          unzip -t native/Build/NexoraGPS-0.2.1-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" native/Build/DerivedData/Build/Products/Release-iphoneos/Locus.app/Info.plist
+          /usr/bin/lipo -info native/Build/DerivedData/Build/Products/Release-iphoneos/Locus.app/Locus
+          shasum -a 256 native/Build/NexoraGPS-0.2.1-unsigned.ipa
+      - name: Prepare isolated simulator test copy
+        run: |
+          set -euo pipefail
+          rm -rf native/Build/DerivedData
+          cat > /tmp/nexora_prepare_simulator.py <<'PREPAREPY'
+          """Modify only a throwaway simulator workspace; never the device build."""
+          from pathlib import Path
+          import sys
+          base=Path(sys.argv[1])
+          def edit(name,old,new):
+           p=base/name
+           s=p.read_text()
+           assert s.count(old)==1,(name,old[:60],s.count(old))
+           p.write_text(s.replace(old,new,1))
+          def write(name,content):
+           p=base/name
+           p.parent.mkdir(parents=True,exist_ok=True)
+           p.write_text(content)
+          write("Locus/Engine/LocationEngine.swift", """#if !targetEnvironment(simulator)
+          #error("Simulator-only adapter must never be built for an iPhone")
+          #endif
+          import Foundation
+          
+          enum LocationEngineError: LocalizedError {
+              case locationSet, locationClear, notActive
+              var errorDescription: String? {
+                  switch self {
+                  case .locationSet: return "QA simulated transport failure"
+                  case .locationClear: return "QA simulated clear failure"
+                  case .notActive: return "No active simulation session."
+                  }
+              }
+          }
+          
+          // An in-memory stand-in for the physical-device developer tunnel, not GPS.
+          enum LocationEngine {
+              private static var active = false
+              static var isSessionActive: Bool { active }
+              static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void,LocationEngineError> {
+                  guard !ProcessInfo.processInfo.arguments.contains("--qa-engine-fail"),
+                      latitude.isFinite, longitude.isFinite, abs(latitude) <= 90, abs(longitude) <= 180 else {
+                      return .failure(.locationSet)
+                  }
+                  active = true
+                  return .success(())
+              }
+              static func clear() -> Result<Void,LocationEngineError> {
+                  guard active else { return .failure(.notActive) }
+                  active = false
+                  return .success(())
+              }
+          }
+          """)
+          write("Locus/Engine/PairOnDeviceService.swift", """#if !targetEnvironment(simulator)
+          #error("Simulator-only pairing stand-in must not ship")
+          #endif
+          import Foundation
+          import SwiftUI
+          
+          @MainActor final class PairOnDeviceService: ObservableObject {
+              enum Phase: Equatable {
+                  case idle, advertising, deviceConnected, awaitingPIN(String), succeeded, failed(String)
+              }
+              @Published private(set) var phase: Phase = .idle
+              @Published private(set) var pin: String? = nil
+              var isBusy: Bool { false }
+              func start(pairingStore: PairingStore) { phase = .failed("Physical-device pairing is not available in Simulator.") }
+              func resetToIdle() { phase = .idle }
+              func acknowledgeFailure() { phase = .idle }
+          }
+          """)
+          edit("Locus/Engine/PairingStore.swift","    func refresh() {","""    func refresh() {
+                  if ProcessInfo.processInfo.arguments.contains("--qa-simulator") {
+                      hasPairingFile = true
+                      return
+                  }""")
+          p=base/'Locus/Support/LocalDevVPN.swift'
+          s=p.read_text()
+          a=s.index("    static var isConnected: Bool {"); b=s.index("    static func openInstalled()",a)
+          s=s[:a]+"""    static var isConnected: Bool {
+                  ProcessInfo.processInfo.arguments.contains("--qa-simulator")
+              }
+          
+          """+s[b:]
+          p.write_text(s)
+          # QA placeholder start avoids permission pop-ups on CI; app UI elsewhere is original.
+          edit("Locus/Engine/BackgroundKeepAlive.swift","    func start() {","""    func start() {
+                  if ProcessInfo.processInfo.arguments.contains("--qa-simulator") { return }""")
+          edit("Locus/Features/Map/RootView.swift","            Text(title)","            Text(title).accessibilityIdentifier(\"qa-location-status\")")
+          edit("Locus/Features/Map/RootView.swift","                        Text(String(format: \"%.6f, %.6f\", locale: Locale(identifier: \"en_US_POSIX\"), pin.latitude, pin.longitude))","                        Text(String(format: \"%.6f, %.6f\", locale: Locale(identifier: \"en_US_POSIX\"), pin.latitude, pin.longitude)).accessibilityIdentifier(\"qa-selected-coordinate\")")
+          edit("Locus/Features/Map/RootView.swift","            .disabled(session.isBusy || session.pin == nil)","            .accessibilityIdentifier(\"qa-activate\")\n            .disabled(session.isBusy || session.pin == nil)")
+          edit("Locus/Features/Map/RootView.swift","            .disabled(session.isBusy || !canRestore)","            .accessibilityIdentifier(\"qa-restore\")\n            .disabled(session.isBusy || !canRestore)")
+          edit("Locus/Features/Map/RootView.swift","        VStack(spacing: 12) {","""        VStack(spacing: 12) {
+                      Text("SIMULATOR QA — mock transport")
+                          .font(.caption2.weight(.semibold))
+                          .foregroundStyle(.orange)
+                          .accessibilityIdentifier("qa-mock-banner")""")
+          # XcodeGen builds an actual iOS simulator application and UI test bundle.
+          p=base/'project.yml'; s=p.read_text()
+          s += """
+                  OTHER_LDFLAGS[sdk=iphonesimulator*]:
+                    - "$(inherited)"
+            NexoraGPSUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources:
+                - path: TestsUI
+              dependencies:
+                - target: Locus
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: com.nexoraworks.gps.uitests
+                  SWIFT_VERSION: "5.0"
+            NexoraGPSUnitTests:
+              type: bundle.unit-test
+              platform: iOS
+              sources:
+                - path: TestsUnit
+              dependencies:
+                - target: Locus
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: com.nexoraworks.gps.unittests
+                  SWIFT_VERSION: "5.0"
+          schemes:
+            NexoraGPSQA:
+              build:
+                targets:
+                  Locus: all
+                  NexoraGPSUITests: [test]
+                  NexoraGPSUnitTests: [test]
+              test:
+                targets:
+                  - NexoraGPSUITests
+                  - NexoraGPSUnitTests
+          """
+          s=s.replace('        CODE_SIGN_ENTITLEMENTS: Locus/Resources/Locus.entitlements\n','')
+          s=s.replace('          - "-lidevice_ffi"\n','')
+          p.write_text(s)
+          PREPAREPY
+          python3 /tmp/nexora_prepare_simulator.py native
+          mkdir -p native/TestsUI
+          cat > native/TestsUI/NexoraGPSUITests.swift <<'TESTSWIFT'
+          import XCTest
+          import CoreLocation
+          
+          final class NexoraGPSUITests: XCTestCase {
+              private func launch(fail: Bool = false) -> XCUIApplication {
+                  let app = XCUIApplication()
+                  continueAfterFailure = false
+                  app.launchArguments = ["--qa-simulator", "-locus.setupComplete", "YES"]
+                  if fail { app.launchArguments.append("--qa-engine-fail") }
+                  app.launch()
+                  XCTAssertTrue(app.staticTexts["qa-mock-banner"].waitForExistence(timeout: 30))
+                  return app
+              }
+              private func waitCheck(_ prefix: String, app: XCUIApplication, timeout: Double = 20) {
+                  let check=app.staticTexts["system-location-verification"]
+                  XCTAssertTrue(check.waitForExistence(timeout: 10))
+                  let pred=NSPredicate(format:"label BEGINSWITH %@",prefix)
+                  expectation(for: pred,evaluatedWith:check)
+                  waitForExpectations(timeout: timeout)
+              }
+              private func capture(_ name: String, app: XCUIApplication) {
+                  let a = XCTAttachment(screenshot: app.screenshot()); a.name = name
+                  a.lifetime = .keepAlways; add(a)
+              }
+              private func selectPoint(_ app: XCUIApplication) -> CLLocationCoordinate2D {
+                  app.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.43)).tap()
+                  let pin=app.staticTexts["qa-selected-coordinate"]
+                  XCTAssertTrue(pin.waitForExistence(timeout: 12))
+                  XCTAssertTrue(app.buttons["qa-activate"].isEnabled)
+                  let parts=pin.label.replacingOccurrences(of:"−",with:"-").split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) }
+                  XCTAssertEqual(parts.count,2)
+                  guard parts.count==2,let lat=Double(parts[0]),let lon=Double(parts[1]) else {
+                      XCTFail("Selected coordinate did not parse: "+pin.label)
+                      return CLLocationCoordinate2D(latitude:0,longitude:0)
+                  }
+                  return CLLocationCoordinate2D(latitude:lat,longitude:lon)
+              }
+              private func enterExactCoordinate(_ app: XCUIApplication) -> CLLocationCoordinate2D {
+                  let search=app.textFields["precise-coordinate-search"]
+                  XCTAssertTrue(search.waitForExistence(timeout:10))
+                  search.tap()
+                  search.typeText("31.955221,35.945029\n")
+                  let coordinate=app.staticTexts["qa-selected-coordinate"]
+                  XCTAssertTrue(coordinate.waitForExistence(timeout:10))
+                  XCTAssertEqual(coordinate.label,"31.955221, 35.945029")
+                  XCTAssertTrue(app.buttons["qa-activate"].isEnabled)
+                  return CLLocationCoordinate2D(latitude:31.955221,longitude:35.945029)
+              }
+              private func systemLocation(_ coordinate: CLLocationCoordinate2D) {
+                  // Only XCTest supplies the system coordinate; the app's transport adapter cannot do this.
+                  XCUIDevice.shared.location=XCUILocation(location: CLLocation(latitude:coordinate.latitude,longitude:coordinate.longitude))
+              }
+              func testSystemMatchAndRestoreUncertainty() {
+                  let app = launch()
+                  defer { XCUIDevice.shared.location=nil }
+                  let activate=app.buttons["qa-activate"],restore=app.buttons["qa-restore"]
+                  XCTAssertFalse(activate.isEnabled); XCTAssertFalse(restore.isEnabled)
+                  let pin=enterExactCoordinate(app)
+                  activate.tap()
+                  systemLocation(pin)
+                  waitCheck("قراءة iOS مطابقة", app:app)
+                  capture("01-system-match-from-XCTest",app:app)
+                  XCTAssertTrue(restore.isEnabled)
+                  restore.tap()
+                  // XCTest still supplies an external simulated coordinate. Clearing mock transport must not be treated as proof of restoration.
+                  systemLocation(pin)
+                  waitCheck("الاستعادة غير مؤكدة", app:app,timeout:25)
+                  capture("02-restore-not-confirmed",app:app)
+              }
+              func testDifferentSystemLocationMustNotMatch() {
+                  let app=launch()
+                  defer { XCUIDevice.shared.location=nil }
+                  let pin=selectPoint(app)
+                  let other=CLLocationCoordinate2D(latitude:pin.latitude > 0 ? -35 : 35, longitude:pin.longitude > 0 ? -120 : 120)
+                  app.buttons["qa-activate"].tap()
+                  systemLocation(other)
+                  waitCheck("قراءة iOS غير مطابقة",app:app,timeout:25)
+                  capture("03-system-mismatch", app:app)
+                  XCTAssertTrue(app.buttons["qa-restore"].isEnabled)
+              }
+              func testTransportFailureDoesNotReportMatch() {
+                  let app=launch(fail:true)
+                  _=selectPoint(app)
+                  app.buttons["qa-activate"].tap()
+                  let alert=app.alerts.firstMatch
+                  XCTAssertTrue(alert.waitForExistence(timeout: 10))
+                  XCTAssertTrue(alert.staticTexts["QA simulated transport failure"].exists)
+                  capture("04-transport-failure",app:app)
+                  XCTAssertFalse(app.staticTexts["الموقع مطابق لقراءة iOS"].exists)
+              }
+          }
+          TESTSWIFT
+          mkdir -p native/TestsUnit
+          cat > native/TestsUnit/LocationMatchPolicyTests.swift <<'UNITSWIFT'
+          import XCTest
+          import CoreLocation
+          @testable import Locus
+          
+          final class LocationMatchPolicyTests: XCTestCase {
+              func testMovingCoordinateNeverReportsPriorMatch() {
+                  XCTAssertFalse(SystemLocationCheck.movingUnverified.isMatch)
+                  XCTAssertFalse(SystemLocationCheck.checking.isMatch)
+                  XCTAssertTrue(SystemLocationCheck.matched(0, true).isMatch)
+              }
+              private let target = CLLocationCoordinate2D(latitude: 24.7136, longitude: 46.6753)
+              private let now = Date(timeIntervalSince1970: 2_000_000_000)
+              private func fix(_ coord: CLLocationCoordinate2D? = nil, accuracy: Double = 5, offset: Double = -1) -> CLLocation {
+                  CLLocation(coordinate: coord ?? target, altitude: 0, horizontalAccuracy: accuracy,
+                             verticalAccuracy: 5, timestamp: now.addingTimeInterval(offset))
+              }
+              private func assess(_ point: CLLocation, target: CLLocationCoordinate2D? = nil) -> LocationFixAssessment {
+                  LocationMatchPolicy.assess(point,target:target ?? self.target,since:now.addingTimeInterval(-4),now:now)
+              }
+              func testExactTarget() { XCTAssertEqual(assess(fix()), .matches(0)) }
+              func testNearTarget() {
+                  guard case .matches(let meters) = assess(fix(CLLocationCoordinate2D(latitude: target.latitude+0.000027, longitude: target.longitude))) else {
+                      return XCTFail("~3m must count as a match")
+                  }
+                  XCTAssertLessThan(meters, 5)
+              }
+              func testFarTarget() {
+                  guard case .differs(let meters) = assess(fix(CLLocationCoordinate2D(latitude: target.latitude+0.000065, longitude: target.longitude))) else {
+                      return XCTFail("~7m must not match")
+                  }
+                  XCTAssertGreaterThan(meters, 5)
+              }
+              func testStaleTimestamp() { XCTAssertEqual(assess(fix(offset:-5)), .unusable) }
+              func testFutureTimestamp() { XCTAssertEqual(assess(fix(offset:5)), .unusable) }
+              func testNegativeAccuracy() { XCTAssertEqual(assess(fix(accuracy:-1)), .unusable) }
+              func testPoorAccuracy() { XCTAssertEqual(assess(fix(accuracy:200)), .unusable) }
+              func testAcrossAntimeridian() {
+                  let a=CLLocationCoordinate2D(latitude: 0, longitude: 179.99999)
+                  let b=CLLocationCoordinate2D(latitude: 0, longitude: -179.99999)
+                  guard case .matches = assess(fix(b),target:a) else { return XCTFail("Must use globe distance, not raw longitude difference") }
+              }
+              func testAccuracyExactlyAtLimit() { XCTAssertEqual(assess(fix(accuracy:10)), .matches(0)) }
+              func testAccuracyJustBeyondLimit() { XCTAssertEqual(assess(fix(accuracy:10.01)), .unusable) }
+              func testExactCoordinateParser() throws {
+                  let c=try XCTUnwrap(ExactCoordinateInput.parse("31.955221, 35.945029"))
+                  XCTAssertEqual(c.latitude,31.955221,accuracy:0.0000000001)
+                  XCTAssertEqual(c.longitude,35.945029,accuracy:0.0000000001)
+              }
+              func testArabicCoordinateParser() throws {
+                  let c=try XCTUnwrap(ExactCoordinateInput.parse("٣١٫٩٥٥٢٢١، ٣٥٫٩٤٥٠٢٩"))
+                  XCTAssertEqual(c.latitude,31.955221,accuracy:0.0000000001)
+                  XCTAssertEqual(c.longitude,35.945029,accuracy:0.0000000001)
+              }
+              func testInvalidCoordinateParser() {
+                  for bad in ["91,0","0,181","NaN,0","1,Infinity","1,2,3","1,","London, UK"] {
+                      XCTAssertNil(ExactCoordinateInput.parse(bad),bad)
+                  }
+              }
+              func testCoordinateRangeEdges() throws {
+                  let c=try XCTUnwrap(ExactCoordinateInput.parse("-90,180"))
+                  XCTAssertEqual(c.latitude,-90); XCTAssertEqual(c.longitude,180)
+              }
+              func testRemoteCountryMismatch() {
+                  guard case .differs = assess(fix(CLLocationCoordinate2D(latitude: -33.87, longitude: 151.20))) else {
+                      return XCTFail("A remote location must not count as a match")
+                  }
+              }
+          }
+          UNITSWIFT
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          (cd native && xcodegen generate)
+          xcodebuild -version | tee artifacts/xcode.txt
+      - name: Choose actual iOS Simulator model and runtime
+        run: |
+          set -euo pipefail
+          xcrun simctl list -j devices available > artifacts/devices.json
+          xcrun simctl list -j runtimes > artifacts/runtimes.json
+          xcrun simctl list -j devicetypes > artifacts/devicetypes.json
+          python3 - <<'PY'
+          import json, subprocess, os
+          from pathlib import Path
+          records=json.loads(Path('artifacts/devices.json').read_text())['devices']
+          runtimes=json.loads(Path('artifacts/runtimes.json').read_text())['runtimes']
+          device_types=json.loads(Path('artifacts/devicetypes.json').read_text())['devicetypes']
+          ios=[r for r in runtimes if r.get('isAvailable') and 'iOS-' in r['identifier']]
+          assert ios, 'No iOS simulator runtime installed'
+          key=lambda r: tuple(int(v) for v in r['version'].split('.'))
+          ios.sort(key=key,reverse=True)
+          selected=None
+          for rt in ios:
+              exact=[d for d in records.get(rt['identifier'],[]) if d['name']=='iPhone 16']
+              if exact:
+                  selected=(rt,exact[0]['udid'],'iPhone 16')
+                  break
+              dt=next((d for d in device_types if d['name']=='iPhone 16'),None)
+              if dt:
+                  p=subprocess.run(['xcrun','simctl','create','Nexora QA iPhone 16',dt['identifier'],rt['identifier']],capture_output=True,text=True)
+                  if p.returncode==0:
+                      selected=(rt,p.stdout.strip(),'iPhone 16')
+                      break
+          if not selected:
+              for rt in ios:
+                  phone=next((d for d in records.get(rt['identifier'],[]) if d['name'].startswith('iPhone')),None)
+                  if phone:
+                      selected=(rt,phone['udid'],phone['name'])
+                      break
+          assert selected,'No usable iPhone simulator'
+          rt,udid,name=selected
+          Path('artifacts/device.txt').write_text(f'{name} / iOS {rt["version"]}\n{udid}\nMock device transport; Core Location receives XCTest-injected simulator coordinates. Physical iPhone GPS NOT tested.\n')
+          print(Path('artifacts/device.txt').read_text())
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write(f'SIM_UDID={udid}\n')
+          PY
+          SIM_UDID=$(sed -n 2p artifacts/device.txt)
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+      - name: Run native iOS Simulator UI tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project native/Locus.xcodeproj -scheme NexoraGPSQA \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath native/Build/Simulator build-for-testing | tee artifacts/compile.log
+          xcrun simctl install "$SIM_UDID" native/Build/Simulator/Build/Products/Debug-iphonesimulator/Locus.app
+          xcrun simctl privacy "$SIM_UDID" grant location com.nexoraworks.gps
+          xcodebuild -project native/Locus.xcodeproj -scheme NexoraGPSQA \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath native/Build/Simulator \
+            -resultBundlePath "$PWD/qa-result.xcresult" \
+            -parallel-testing-enabled NO test-without-building | tee artifacts/xcodebuild.log
+      - name: Preserve actual simulator test results and screenshots
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p artifacts/screenshots
+          if [ -d qa-result.xcresult ]; then
+            xcrun xcresulttool get test-results summary --path qa-result.xcresult > artifacts/test-summary.json || true
+            xcrun xcresulttool export attachments --path qa-result.xcresult --output-path artifacts/screenshots || true
+          fi
+      - name: Print simulator outcome
+        if: always()
+        run: |
+          if [ -f artifacts/test-summary.json ]; then cat artifacts/test-summary.json; fi
